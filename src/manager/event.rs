@@ -8,6 +8,21 @@ pub(super) fn event_envelope(
     data: Value,
     source: Value,
 ) -> String {
+    render(id, origin, kind, data, source, false)
+}
+
+pub(super) fn verbatim_user(id: &str, data: Value, source: Value) -> String {
+    render(id, Some(id), "user", data, source, true)
+}
+
+fn render(
+    id: &str,
+    origin: Option<&str>,
+    kind: &str,
+    data: Value,
+    source: Value,
+    verbatim: bool,
+) -> String {
     let platform = &source["source"];
     let group = &source["group_context"];
     let source_kind = source["source_kind"].as_str().or(data["source"].as_str());
@@ -32,7 +47,7 @@ pub(super) fn event_envelope(
         attribute(&mut output, name, Some(value));
     }
     match kind {
-        "user" if source_kind == "feishu" => {
+        "user" | "follow_up" if source_kind == "feishu" => {
             for field in ["chat_id", "chat_type", "thread_id", "root_id", "parent_id"] {
                 attribute(&mut output, field, platform[field].as_str());
             }
@@ -86,10 +101,18 @@ pub(super) fn event_envelope(
         ),
         _ => {}
     }
+    if data["handed_back"] == true {
+        attribute(&mut output, "handed_back", Some("true"));
+    }
+    attribute(&mut output, "ticket_id", data["ticket_id"].as_str());
     output.push_str(">\n");
+    element(&mut output, "handback_reason", &data["handback_reason"], 1);
     let input = &data["user_input"];
     match kind {
-        "user" => {
+        "user" | "follow_up" => {
+            if kind == "follow_up" {
+                element(&mut output, "thread_key", &data["thread_key"], 1);
+            }
             let resources = input["resources"]
                 .as_array()
                 .map(Vec::as_slice)
@@ -99,10 +122,15 @@ pub(super) fn event_envelope(
                 .filter(|r| r["quoted"] != true && r["preceding"] != true)
                 .collect::<Vec<_>>();
             if let Some(body) = input["body"].as_str()
-                && (direct.is_empty()
+                && (verbatim
+                    || direct.is_empty()
                     || !media_placeholder(body, platform["message_type"].as_str()))
             {
-                let body = crate::feishu::render_mentions(body, &platform["mentions"]);
+                let body = if verbatim {
+                    body.to_owned()
+                } else {
+                    crate::feishu::render_mentions(body, &platform["mentions"])
+                };
                 element(&mut output, "body", &Value::from(body), 1);
             }
             attachments(&mut output, &direct, 1);

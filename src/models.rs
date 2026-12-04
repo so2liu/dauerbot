@@ -288,19 +288,71 @@ fn add(catalog: &mut Catalog, id: &str, label: &str, provider: Option<&str>, sou
         model: id.into(),
         provider: provider.map(str::to_owned),
     };
-    if let Ok(selection) = validate(&catalog.agent, &selection)
-        && !catalog
+    if let Ok(selection) = validate(&catalog.agent, &selection) {
+        if let Some(existing) = catalog
             .options
-            .iter()
-            .any(|o| o.id == selection.model && o.provider == selection.provider)
-    {
-        catalog.options.push(ModelOption {
-            id: selection.model,
-            label: label.to_owned(),
-            provider: selection.provider,
-            source: source.into(),
-        });
+            .iter_mut()
+            .find(|o| o.id == selection.model && o.provider == selection.provider)
+        {
+            if matches!(source, "native_cache" | "native_catalog" | "native_cli") {
+                existing.source = source.into();
+                existing.label = label.into();
+            }
+        } else {
+            catalog.options.push(ModelOption {
+                id: selection.model,
+                label: label.to_owned(),
+                provider: selection.provider,
+                source: source.into(),
+            });
+        }
     }
+}
+
+pub(crate) fn preference_warning(catalog: &Catalog) -> Option<String> {
+    missing_preference(catalog, true)
+}
+
+pub(crate) fn preference_error(catalog: &Catalog) -> Option<String> {
+    missing_preference(catalog, false)
+}
+
+fn missing_preference(catalog: &Catalog, include_cache: bool) -> Option<String> {
+    let discovered = |o: &&ModelOption| {
+        matches!(o.source.as_str(), "native_catalog" | "native_cli")
+            || (include_cache && o.source == "native_cache")
+    };
+    let selection = catalog.configured.as_ref()?;
+    let selected_provider = selection
+        .provider
+        .as_deref()
+        .or_else(|| catalog.native_default.as_ref()?.provider.as_deref());
+    let provider =
+        selected_provider.or_else(|| catalog.options.iter().find(discovered)?.provider.as_deref());
+    let applies =
+        |o: &ModelOption| selected_provider.is_none() || o.provider.as_deref() == selected_provider;
+    let mut options = catalog
+        .options
+        .iter()
+        .filter(discovered)
+        .filter(|o| applies(o))
+        .peekable();
+    if options.peek().is_none()
+        || options.any(|o| o.id == selection.model)
+        || (catalog.agent == "agy"
+            && catalog
+                .options
+                .iter()
+                .any(|o| o.source == "native_config" && o.id == selection.model))
+    {
+        return None;
+    }
+    Some(format!(
+        "Saved model '{}' is absent from the {} catalog for provider '{}'. Choose an available model or clear the preference.",
+        selection.model,
+        catalog.agent,
+        provider.unwrap_or("native default"),
+    ))
 }
 
 fn native_files(agent: &str, cwd: &Path, home: &Path, configured: Option<Selection>) -> Catalog {
@@ -333,33 +385,28 @@ fn native_files(agent: &str, cwd: &Path, home: &Path, configured: Option<Selecti
                     provider: provider.clone(),
                 });
             }
-            let paths = if let Some(path) = toml_string(&config, "model_catalog_json") {
-                let path = PathBuf::from(path);
-                vec![if path.is_absolute() {
-                    path
-                } else {
-                    cwd.join(path)
-                }]
-            } else {
-                vec![dir.join("models_cache.json")]
+            let (path, source) = match toml_string(&config, "model_catalog_json") {
+                Some(path) => (cwd.join(path), "native_catalog"),
+                None => (dir.join("models_cache.json"), "native_cache"),
             };
-            for path in paths {
-                if let Some(value) = json_file(&path)
-                    && let Some(models) = value.get("models").and_then(Value::as_array)
-                {
-                    for model in models {
-                        if model["visibility"] == "hide" {
-                            continue;
-                        }
-                        if let Some(id) = model["slug"].as_str() {
-                            add(
-                                &mut catalog,
-                                id,
-                                model["display_name"].as_str().unwrap_or(id),
-                                provider.as_deref(),
-                                "native_catalog",
-                            );
-                        }
+            if let Some(value) = json_file(&path)
+                && let Some(models) = value.get("models").and_then(Value::as_array)
+            {
+                for model in models {
+                    if let Some(id) = model["slug"].as_str()
+                        && (model["visibility"] != "hide"
+                            || catalog
+                                .configured
+                                .as_ref()
+                                .is_some_and(|selected| selected.model == id))
+                    {
+                        add(
+                            &mut catalog,
+                            id,
+                            model["display_name"].as_str().unwrap_or(id),
+                            provider.as_deref(),
+                            source,
+                        );
                     }
                 }
             }
@@ -560,6 +607,64 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn only_native_catalog_evidence_rejects_a_saved_model() {
+        let mut catalog = Catalog {
+            agent: "codex".into(),
+            options: Vec::new(),
+            configured: Some(Selection {
+                model: "gpt-stale".into(),
+                provider: None,
+            }),
+            native_default: None,
+            effective: None,
+            effective_source: "unverified".into(),
+            warnings: Vec::new(),
+        };
+        add(
+            &mut catalog,
+            "gpt-stale",
+            "Saved",
+            None,
+            "project_preference",
+        );
+        add(
+            &mut catalog,
+            "gpt-current",
+            "Configured",
+            Some("fixture"),
+            "native_config",
+        );
+        assert!(preference_warning(&catalog).is_none());
+        add(
+            &mut catalog,
+            "gpt-current",
+            "Cached",
+            Some("fixture"),
+            "native_cache",
+        );
+        assert!(preference_warning(&catalog).is_some());
+        assert!(preference_error(&catalog).is_none());
+        add(
+            &mut catalog,
+            "gpt-current",
+            "Discovered",
+            Some("fixture"),
+            "native_catalog",
+        );
+        let warning = preference_error(&catalog).unwrap();
+        assert!(warning.contains("gpt-stale") && warning.contains("fixture"));
+        add(
+            &mut catalog,
+            "gpt-stale",
+            "Discovered",
+            Some("fixture"),
+            "native_catalog",
+        );
+        assert!(preference_warning(&catalog).is_none());
+        assert!(preference_error(&catalog).is_none());
     }
 
     #[test]

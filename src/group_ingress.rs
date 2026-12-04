@@ -105,14 +105,20 @@ pub(crate) fn classify(
             Decision::Ignore
         });
     }
-    Ok(if owns_topic(c, project, chat, source)? {
+    Ok(if owns_topic(c, project, app, chat, source)? {
         Decision::Accept
     } else {
         Decision::Ignore
     })
 }
 
-fn owns_topic(c: &Connection, project: &str, chat: &str, source: &Value) -> Result<bool> {
+fn owns_topic(
+    c: &Connection,
+    project: &str,
+    app: &str,
+    chat: &str,
+    source: &Value,
+) -> Result<bool> {
     let parent = source["parent_id"].as_str().unwrap_or("");
     let strongest = associations(
         c,
@@ -122,6 +128,11 @@ fn owns_topic(c: &Connection, project: &str, chat: &str, source: &Value) -> Resu
     )?;
     if !strongest.is_empty() {
         return Ok(strongest.len() == 1 && strongest[0] == project);
+    }
+    let keys = crate::tickets::feishu_keys(source, "");
+    let channel = format!("feishu:{app}:{chat}");
+    if !crate::tickets::subscribed(c, project, &channel, &keys)?.is_empty() {
+        return Ok(true);
     }
     let thread = source["thread_id"].as_str().unwrap_or("");
     let root = source["root_id"].as_str().unwrap_or("");
@@ -417,6 +428,61 @@ mod tests {
         }
         assert_eq!(status(&app, &a, "om_exact_parent"), Some("queued".into()));
         assert_eq!(status(&app, &b, "om_exact_parent"), None);
+        app.db
+            .sync(|c| {
+                for bot in [&a, &b] {
+                    let project = db::project_by_key(c, &bot.project_id)?;
+                    let channel = format!("feishu:{}:oc_group", bot.app_id);
+                    let ticket =
+                        crate::tickets::create(c, &project, &channel, "Shared topic", "origin")?;
+                    crate::tickets::subscribe(
+                        c,
+                        &ticket.id,
+                        &["feishu:thread:oc_group:omt_shared".into()],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        for bot in [&a, &b] {
+            ingest(
+                &app,
+                bot,
+                &event(
+                    bot,
+                    "om_subscribed_parent",
+                    "group",
+                    Value::Null,
+                    "omt_shared",
+                    "om_shared",
+                    "om_a_shared",
+                    "reply to A",
+                ),
+            );
+            ingest(
+                &app,
+                bot,
+                &event(
+                    bot,
+                    "om_subscribed_topic",
+                    "group",
+                    Value::Null,
+                    "omt_shared",
+                    "om_shared",
+                    "om_shared",
+                    "topic follow-up",
+                ),
+            );
+            assert_eq!(
+                status(&app, bot, "om_subscribed_topic"),
+                Some("queued".into())
+            );
+        }
+        assert_eq!(
+            status(&app, &a, "om_subscribed_parent"),
+            Some("queued".into())
+        );
+        assert_eq!(status(&app, &b, "om_subscribed_parent"), None);
         sent(
             &app,
             &a,

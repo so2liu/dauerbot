@@ -54,6 +54,8 @@ pub struct Event {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Run {
+    #[serde(default)]
+    pub ticket_id: Option<String>,
     pub id: String,
     pub project_id: String,
     #[serde(skip_serializing)]
@@ -204,6 +206,7 @@ pub fn migrate(c: &Connection) -> Result<()> {
           PRIMARY KEY(project_id,generation));
         ",
     )?;
+    crate::tickets::migrate(c)?;
     let has_purpose: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_timers') WHERE name='purpose')",
         [],
@@ -288,10 +291,10 @@ fn run_row(r: &Row<'_>) -> rusqlite::Result<Run> {
         started_at: r.get(7)?,
         updated_at: r.get(8)?,
         finished_at: r.get(9)?,
+        ticket_id: r.get(10)?,
     })
 }
-const RUN: &str =
-    "id,project_id,task_id,event_id,generation,status,error,started_at,updated_at,finished_at";
+const RUN: &str = "id,project_id,task_id,event_id,generation,status,error,started_at,updated_at,finished_at,ticket_id";
 fn execution_row(r: &Row<'_>) -> rusqlite::Result<Execution> {
     Ok(Execution {
         generation: r.get(0)?,
@@ -648,8 +651,12 @@ fn claim(
             "UPDATE work_tasks SET status='running',updated_at=? WHERE id=?",
             params![now, event.task_id],
         )?;
-        c.execute("INSERT INTO work_runs(id,project_id,task_id,event_id,generation,status,started_at,updated_at)
-          VALUES(?,?,?,?,?,'submitting',?,?)",params![id,project,event.task_id,event.id,generation,now,now])?;
+        let ticket = event.payload["ticket_id"].as_str();
+        if let Some(ticket) = ticket {
+            crate::tickets::working(c, ticket, generation, now)?;
+        }
+        c.execute("INSERT INTO work_runs(id,project_id,task_id,event_id,generation,status,started_at,updated_at,ticket_id)
+          VALUES(?,?,?,?,?,'submitting',?,?,?)",params![id,project,event.task_id,event.id,generation,now,now,ticket])?;
         activity(c, project, generation, now)?;
         Ok(Some(run(c, project, &id)?))
     })
@@ -661,10 +668,16 @@ pub fn delivery(c: &Connection, run_id: &str, status: &str, error: &str, now: i6
         "Invalid delivery state"
     );
     transaction(c, |c| {
-        let (event, task, current, project): (String, String, String, String) = c.query_row(
-            "SELECT event_id,task_id,status,project_id FROM work_runs WHERE id=?",
+        let (event, task, current, project, ticket): (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+        ) = c.query_row(
+            "SELECT event_id,task_id,status,project_id,ticket_id FROM work_runs WHERE id=?",
             [run_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         // A fast MCP receipt or finish can arrive before the send call returns.
         if !["submitting", "submitted", "uncertain"].contains(&current.as_str()) {
@@ -696,6 +709,13 @@ pub fn delivery(c: &Connection, run_id: &str, status: &str, error: &str, now: i6
                 task
             ],
         )?;
+        if let Some(ticket) = ticket {
+            match status {
+                "failed" => crate::tickets::report(c, &ticket, "failed", None, Some(error))?,
+                "queued" => crate::tickets::report(c, &ticket, "queued", None, None)?,
+                _ => {}
+            }
+        }
         if matches!(status, "failed" | "uncertain") {
             crate::manager::worker_changed(c, &project)?;
         }

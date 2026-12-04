@@ -149,6 +149,8 @@ pub(crate) fn snapshot(c: &Connection, p: &Project) -> Result<Value> {
         workers.push(json!({
             "role":"legacy_primary","agent":p.agent,"generation":p.generation,
             "terminal_id":p.terminal,"native_session":p.native_session,"ready":p.ready,
+            "configured_model":models::load(c, &p.id, &p.agent)?.map(|s| s.model),
+            "running_model":p.execution["running_model"],
             "mcp_registered":p.execution["mcp_registered"]==true
         }));
     }
@@ -179,9 +181,33 @@ pub(crate) fn snapshot(c: &Connection, p: &Project) -> Result<Value> {
         workers.push(json!({"role":"task_worker","agent":worker.agent,"generation":generation,
             "terminal_id":worker.terminal,"native_session":worker.native_session,"ready":worker.ready,
             "mcp_registered":worker.execution["mcp_registered"]==true,"status":s.state,"reason":s.error,
-            "tasks":tasks}));
+            "configured_model":models::load(c, &p.id, &worker.agent)?.map(|s| s.model),
+            "running_model":worker.execution["running_model"],"tasks":tasks}));
     }
     Ok(json!(workers))
+}
+
+pub(crate) async fn model_warnings(app: &App, parent: &Project, workers: &mut Value) {
+    let Some(workers) = workers.as_array_mut() else {
+        return;
+    };
+    for agent in CLI_NAMES {
+        if !workers
+            .iter()
+            .any(|w| w["agent"] == agent && w["configured_model"].is_string())
+        {
+            continue;
+        }
+        let project = parent.id.clone();
+        if let Ok(Some(selection)) = app.db.call(move |c| models::load(c, &project, agent)).await
+            && let Ok(catalog) = models::discover(&candidate(parent, agent), Some(selection)).await
+            && let Some(warning) = models::preference_warning(&catalog)
+        {
+            for worker in workers.iter_mut().filter(|w| w["agent"] == agent) {
+                worker["model_warning"] = json!(warning);
+            }
+        }
+    }
 }
 
 pub(crate) enum Selection {
@@ -344,12 +370,26 @@ fn allocate(c: &Connection, parent: &Project, limit: Option<usize>, idle_seats: 
         return Ok(());
     }
     let pending = tx.prepare(
-        "SELECT id,json_extract(payload,'$.expected_agent'),json_extract(payload,'$.origin_event_id')
-         FROM work_events WHERE project_id=? AND source='manager_worker' AND status='worker_waiting'
+        "SELECT id,json_extract(payload,'$.expected_agent'),json_extract(payload,'$.origin_event_id'),
+                json_extract(payload,'$.ticket_id') FROM work_events WHERE project_id=? AND source='manager_worker' AND status='worker_waiting'
          AND json_extract(payload,'$.target_generation') IS NULL ORDER BY rowid",
-    )?.query_map([&parent.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)))?
+    )?.query_map([&parent.id], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (event, agent, origin) in pending {
+    for (event, agent, origin, ticket) in pending {
+        if let Some(ticket) = &ticket {
+            let assigned: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_runs WHERE ticket_id=?1
+                   AND status IN ('submitting','submitted','running','uncertain'))
+                 OR EXISTS(SELECT 1 FROM work_events WHERE source='manager_worker'
+                   AND status='worker_waiting' AND json_extract(payload,'$.ticket_id')=?1
+                   AND json_extract(payload,'$.target_generation') IS NOT NULL)",
+                [ticket],
+                |r| r.get(0),
+            )?;
+            if assigned {
+                continue;
+            }
+        }
         let idle: Option<String> = tx.query_row(
             "SELECT w.generation FROM manager_workers w
              WHERE w.project_id=?1 AND w.agent=?2 AND w.token='' AND w.state='ready'
@@ -359,8 +399,9 @@ fn allocate(c: &Connection, parent: &Project, limit: Option<usize>, idle_seats: 
              AND NOT EXISTS(SELECT 1 FROM work_runs r WHERE r.project_id=w.project_id AND r.generation=w.generation
                  AND r.status IN ('submitting','submitted','running','uncertain'))
              AND NOT EXISTS(SELECT 1 FROM work_leases t WHERE t.project_id=w.project_id AND t.generation=w.generation AND t.active=1)
-             ORDER BY w.rowid LIMIT 1",
-            params![parent.id, agent, json!(idle_seats).to_string()], |row| row.get(0),
+             ORDER BY COALESCE(w.generation=(SELECT worker_generation FROM tickets WHERE id=?4),0) DESC,
+                      w.rowid LIMIT 1",
+            params![parent.id, agent, json!(idle_seats).to_string(), ticket], |row| row.get(0),
         ).optional()?;
         let generation = if let Some(idle) = idle {
             idle
@@ -520,11 +561,18 @@ async fn launch(app: &App, mut p: Project) -> Result<()> {
     let id = p.id.clone();
     let agent = p.agent.clone();
     let selection = app.db.call(move |c| models::load(c, &id, &agent)).await?;
+    if let Some(selection) = &selection
+        && let Ok(catalog) = models::discover(&p, Some(selection.clone())).await
+        && let Some(error) = models::preference_error(&catalog)
+    {
+        anyhow::bail!("{error}");
+    }
     let argv = adapter::plain_worker_args(&p, selection.as_ref())?;
     let resolved = resolve_program(&p, &argv[0]).await;
     p.execution = herdr::prepare_plain_worker(&cfg, &p, &argv, &p.generation).await?;
     p.execution["api_protocol"] = json!(crate::api::PROTOCOL);
     p.execution["plain_worker"] = json!(true);
+    p.execution["running_model"] = json!(selection.as_ref().map(|s| &s.model));
     p.execution["worker_program"] = json!(argv[0]);
     p.execution["worker_program_resolved"] = json!(resolved);
     p.terminal = p.execution["terminal_id"].as_str().map(str::to_owned);
@@ -621,6 +669,13 @@ pub(crate) fn fail(c: &Connection, project: &str, generation: &str, reason: &str
     if changed != 0 {
         observation(&tx, project, generation, "unavailable", reason)?;
     }
+    tx.execute(
+        "UPDATE tickets SET stage='failed',question=NULL,last_error=?1,updated_at=?2
+         WHERE state!='stopped' AND id IN (SELECT json_extract(payload,'$.ticket_id')
+            FROM work_events WHERE project_id=?3 AND source='manager_worker' AND status='worker_waiting'
+            AND json_extract(payload,'$.target_generation')=?4)",
+        params![reason,db::now(),project,generation],
+    )?;
     tx.execute("UPDATE work_tasks SET status='failed',updated_at=? WHERE id IN
         (SELECT task_id FROM work_events WHERE project_id=? AND source='manager_worker' AND status='worker_waiting' AND json_extract(payload,'$.target_generation')=?)",
         params![db::now(),project,generation])?;
@@ -643,9 +698,11 @@ async fn launch_assigned(app: &App, worker: Project) -> Result<()> {
         Ok(c.execute("UPDATE manager_workers SET state='starting',created_at=? WHERE project_id=? AND generation=? AND state='reserved'",
             params![db::now(),reserved.id,reserved.generation])? == 1)
     }).await?;
-    if can_launch && launch(app, worker).await.is_err() {
-        app.db.call(move |c| fail(c, &project, &generation,
-            "Native startup failed; verify that the CLI is installed and logged in")).await?;
+    if can_launch && let Err(error) = launch(app, worker).await {
+        let reason = crate::worker_task::diagnostic(&error.context("Native worker startup"));
+        app.db
+            .call(move |c| fail(c, &project, &generation, &reason))
+            .await?;
     }
     Ok(())
 }
@@ -793,6 +850,9 @@ async fn reconcile_one(
     };
     let id = worker.id.clone();
     let generation = worker.generation.clone();
+    if plain && state == "ready" {
+        crate::worker_task::collect(app, cfg, worker, record.as_ref()).await?;
+    }
     if let Some(reason) = failure {
         app.db
             .call(move |c| fail(c, &id, &generation, reason))
@@ -806,9 +866,6 @@ async fn reconcile_one(
         return Ok(());
     };
     let mut worker = worker.clone();
-    if plain && state == "ready" {
-        crate::worker_task::collect(app, cfg, &worker, Some(record)).await?;
-    }
     if plain && check_plain_target(&worker, record).is_err() {
         return Ok(());
     }
@@ -892,6 +949,33 @@ pub(crate) fn closed(c: &Connection, generation: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn terminate_ticket_worker(app: &App, worker: &Project) -> Result<bool> {
+    if worker.terminal.is_some() {
+        let cfg = app.config.read().await.clone();
+        herdr::stop(&cfg, worker).await?;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if observe(&cfg, worker).await?["vanished_execution"] == true {
+                    return Ok::<_, anyhow::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .context("Task worker process disappearance has not been verified")??;
+    }
+    let generation = worker.generation.clone();
+    let project = worker.id.clone();
+    app.db.call(move |c| {
+        let tx = c.unchecked_transaction()?;
+        work::finish_execution(&tx, &project, &generation, "stopped", "Task worker stopped", db::now())?;
+        closed(&tx, &generation)?;
+        tx.commit()?;
+        Ok(())
+    }).await?;
+    Ok(worker.terminal.is_some())
+}
+
 pub(crate) async fn stop_all(app: &App, p: &Project) -> Result<()> {
     let project = p.id.clone();
     app.db.call(move |c| {
@@ -923,7 +1007,6 @@ pub(crate) async fn stop_all(app: &App, p: &Project) -> Result<()> {
                 .collect::<Result<Vec<_>>>()
         })
         .await?;
-    let cfg = app.config.read().await.clone();
     let mut incomplete = false;
     for s in seats {
         let worker = s.project;
@@ -940,14 +1023,7 @@ pub(crate) async fn stop_all(app: &App, p: &Project) -> Result<()> {
                     )
                 })
                 .await?;
-            if worker.terminal.is_some() {
-                herdr::stop(&cfg, &worker).await?;
-                ensure!(
-                    observe(&cfg, &worker).await?["vanished_execution"] == true,
-                    "Task worker process disappearance has not been verified"
-                );
-            }
-            app.db.call(move |c| closed(c, &worker.generation)).await
+            terminate_ticket_worker(app, &worker).await
         }
         .await;
         incomplete |= result.is_err();
@@ -979,6 +1055,35 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::UnixListener,
     };
+
+    #[tokio::test]
+    async fn worker_status_distinguishes_saved_and_launched_models() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = App::new(dir.path().join("store"), config::Config::default())?;
+        let project = app
+            .db
+            .create(db::ProjectInput {
+                name: "Worker model fixture".into(),
+                path: dir.path().to_string_lossy().into(),
+                agent: "auto".into(),
+                chat_id: String::new(),
+                native_session: String::new(),
+                extra_args: vec![],
+            })
+            .await?;
+        app.db.sync(|c| {
+            models::save(c, &project.id, "codex", Some(&models::Selection {
+                model:"new-model".into(), provider:None,
+            }))?;
+            c.execute("INSERT INTO manager_workers(generation,project_id,agent,state,created_at,execution)
+                VALUES('seat',?,'codex','ready',0,?)",
+                params![project.id,json!({"terminal_id":"term","running_model":"old-model"}).to_string()])?;
+            let workers = snapshot(c, &project)?;
+            assert_eq!(workers[0]["configured_model"], "new-model");
+            assert_eq!(workers[0]["running_model"], "old-model");
+            Ok(())
+        })
+    }
 
     #[test]
     fn migration_removes_legacy_uniqueness_and_is_repeatable_with_parallel_rows() -> Result<()> {

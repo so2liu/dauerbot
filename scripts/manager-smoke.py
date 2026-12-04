@@ -1,4 +1,4 @@
-"""Isolated manager/provider → real legacy HERDR/MCP → Feishu protocol acceptance.
+"""Isolated manager/provider → real legacy HERDR → Feishu protocol acceptance.
 
 Uses only scripted local HTTP replies and private fixture processes; never a real
 model account, native login or live Dauerbot data directory.
@@ -25,6 +25,24 @@ ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("protocol_fixture", ROOT / "scripts/smoke.py")
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
+
+
+TICKET_WORKER = r"""
+import json
+from pathlib import Path
+import re
+import sys
+
+for line in sys.stdin:
+    assignment = re.search(r'Read ("(?:[^"\\]|\\.)+") .*? as ("(?:[^"\\]|\\.)+")', line)
+    if not assignment:
+        continue
+    task, result = [Path(json.loads(value)) for value in assignment.groups()]
+    request = task.read_text().split("## Verbatim User Request\n", 1)[1]
+    temp = result.with_suffix(".new")
+    temp.write_text(f"Status: ready\n\n## Summary\n{request}\n\n## Changes\nNone\n\n## Evidence\n{task}\n")
+    temp.replace(result)
+"""
 
 
 class Model:
@@ -103,7 +121,7 @@ class Harness:
                 self.env.pop(key, None)
         home = Path(self.runtime.name) / "home"
         home.mkdir()
-        self.env.update(HOME=str(home), SHELL="/bin/sh", XDG_CONFIG_HOME=self.runtime.name, XDG_STATE_HOME=self.runtime.name + "/state")
+        self.env.update(HOME=str(home), SHELL="/bin/sh", HERDR_SESSION=self.session, XDG_CONFIG_HOME=self.runtime.name, XDG_STATE_HOME=self.runtime.name + "/state")
         self.feishu = ThreadingHTTPServer(("127.0.0.1", 0), fixture.Handler)
         fixture.FIXTURE.server = self.feishu
         self.model = ThreadingHTTPServer(("127.0.0.1", 0), ModelHandler)
@@ -132,7 +150,14 @@ class Harness:
             raise RuntimeError(f"{path}: HTTP {error.code}: {error.read().decode()}") from error
 
     def create(self):
-        self.project = self.api("/projects", {"name": "Manager protocol fixture", "path": str(self.workspace), "agent": "custom", "extra_args": [sys.executable, str(ROOT / "scripts/mock_agent.py"), "{bridge_exe}", "{credentials}", "{native_session}", "{instructions}"]})
+        program = self.workspace / "ticket_worker.py"
+        program.write_text(TICKET_WORKER)
+        interpreter = Path(sys.executable).resolve()
+        framework = interpreter.parent.parent / "Resources/Python.app/Contents/MacOS/Python"
+        self.project = self.api("/projects", {
+            "name": "Manager protocol fixture", "path": str(self.workspace), "agent": "custom",
+            "extra_args": [str(framework if framework.is_file() else interpreter), "-u", str(program)],
+        })
         self.key = self.project["id"]
         self.api(f"/projects/{self.key}/bot", {"app_id": "cli_fixture", "app_secret": "fixture-secret"}, "PUT")
         fixture.wait_for(lambda: fixture.FIXTURE.connections, "no fixture SDK connection")
@@ -177,16 +202,23 @@ def run_checks(h):
     route = f"/projects/{h.key}"
     initial = h.api("/manager/provider")
     assert initial["configured"] is False, initial
-    assert h.api(route + "/manager")["status"] == "unavailable"
+    assert h.api(route + "/manager")["status"] == "native"
     try:
         h.api(route + "/agent/mode", {"mode": "native"})
     except RuntimeError as error:
         assert "HTTP 400" in str(error) and "Single-agent mode has been removed" in str(error)
     else:
         raise AssertionError("legacy mode route accepted single-agent mode")
-    assert h.api(route + "/agent/mode", {"mode": "manager"})["mode"] == "manager"
     provider = {"base_url": f"http://127.0.0.1:{h.model.server_port}/v1", "model": "fixture-manager", "api_key": "manager-fixture-secret", "expected_revision": initial["revision"]}
-    h.checks.append("default manager projects report missing shared configuration; legacy native mode is rejected with HTTP 400")
+    initial = h.api("/manager/provider", provider, "PUT")
+    assert h.api(route + "/agent/mode", {"mode": "automatic"})["mode"] == "manager"
+    clearance = {key: value for key, value in provider.items() if key != "api_key"}
+    cleared = h.api("/manager/provider", {
+        **clearance, "expected_revision": initial["revision"], "clear_api_key": True,
+    }, "PUT")
+    provider["expected_revision"] = cleared["revision"]
+    assert h.api(route + "/manager")["status"] == "unavailable"
+    h.checks.append("native compatibility creation, explicit migration, and missing shared Manager configuration")
 
     MODEL.script(
         {"tool": "write_file", "id": "same-provider-call-id", "arguments": {"path": "manager-note.txt", "content": "restricted manager fixture\n"}},
@@ -213,7 +245,7 @@ def run_checks(h):
     assert not h.api(route + "/work")["runs"], "raw manager input was also dispatched to native CLI"
     assert "om_manager_write" in json.dumps(MODEL.requests[0]), "manager context omitted the trusted source message ID required for a topic reply"
     advertised = {t["function"]["name"] for t in MODEL.requests[0]["tools"]}
-    assert advertised == {"read_file", "write_file", "delegate", "worker_status", "steer_worker", "send_md", "send_file", "close_agent", "cli_send_keys", "cli_view", "schedule_run"}, advertised
+    assert advertised == {"read_file", "write_file", "delegate", "stop_ticket", "worker_status", "steer_worker", "send_md", "send_file", "close_agent", "cli_send_keys", "cli_view", "schedule_run"}, advertised
     related = [m for m in fixture.FIXTURE.messages if m.get("fixture_reply_to") == "om_manager_write"]
     assert sum("Your message is saved" in m["content"] for m in related) == 1
     assert len(related) == 3
@@ -282,39 +314,52 @@ def run_checks(h):
     assert not (h.workspace / "stale-write.txt").exists(), "late model tool wrote after supersession"
     h.checks.append("fresh input cancels blocked model request; superseded response cannot admit a file effect")
 
-    MODEL.script({"tool": "delegate", "arguments": {"instructions": "Perform manager-native-delegation-fixture and reply to the trusted source topic."}}, {"text": "Done."})
-    fixture.FIXTURE.emit(fixture.message("om_manager_delegate", "Delegate this coding task to the native worker."))
-    fixture.wait_for(lambda: any(e["source"] == "management" and e["status"] == "delivered" for e in h.api(route + "/work")["events"]), "manager did not wake and delegate to the real HERDR worker", timeout=55)
-    fixture.wait_for(lambda: any("manager-native-delegation-fixture" in m["content"] for m in fixture.FIXTURE.messages), "native fixture did not receive the manager directive")
-    generation = h.api(route)["project"]["generation"]
-    assert h.api(route)["project"]["ready"]
-    h.checks.append("manager delegation wakes isolated native coding worker with real HERDR and exactly three MCP tools")
-
-    # Crash after the real delegation and SDK reply while the next model call
-    # is held. Recovery should reuse the transcript without replaying the tool.
     def rows(sql, params=()):
         with sqlite3.connect((h.run / "bridge.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
             db.execute("PRAGMA query_only=ON")
             return db.execute(sql, params).fetchall()
 
+    MODEL.script({"tool": "delegate", "arguments": {"title": "Native fixture", "target_cli": "custom"}}, {"text": "Done."})
+    fixture.FIXTURE.emit(fixture.message("om_manager_delegate", "Delegate this coding task to the native worker."))
+    def ready_ticket():
+        ready = rows("SELECT id, worker_generation FROM tickets WHERE stage='ready'")
+        return ready[0] if ready else None
+
+    ticket, generation = fixture.wait_for(ready_ticket, "manager did not wake and delegate to the real HERDR worker", timeout=55)
+    worker_result = rows(
+        "SELECT json_extract(payload,'$.worker_result.summary') FROM work_events WHERE source='manager_worker'",
+    )[0][0]
+    assert "Delegate this coding task to the native worker." in worker_result
+    MODEL.script({"tool": "send_md", "arguments": {
+        "to": "oc_fixture", "reply_to_message_id": "om_manager_delegate",
+        "text": "Native fixture done", "ticket_id": ticket, "purpose": "result",
+    }}, {"text": "Done."})
+    fixture.FIXTURE.emit(fixture.message("om_result_fixture", "Publish the fixture result."))
+    fixture.wait_for(
+        lambda: any(m["msg_type"] == "interactive" and "Native fixture done" in m["content"] for m in fixture.FIXTURE.messages),
+        "manager did not send a result card to the topic",
+    )
+    h.checks.append("manager routes the original request to a real isolated HERDR worker and sends a verified ticket result card")
+
+    # Crash after the real delegation while the next model call is held.
+    # Recovery should reuse the transcript without replaying the tool.
     def drained():
         return not rows("SELECT 1 FROM manager_inputs WHERE project_id=? AND status IN ('queued','processing')", (h.key,)) and not rows("SELECT 1 FROM manager_runs WHERE project_id=? AND status='working'", (h.key,))
 
     fixture.wait_for(drained, "prior manager work did not drain before batch regression", timeout=55)
     fixture.wait_for(lambda: not rows("SELECT 1 FROM work_runs WHERE project_id=? AND status IN ('submitted','running')", (h.key,)), "prior native work did not settle", timeout=55)
-    delegation_before = rows("SELECT count(*) FROM work_events WHERE project_id=? AND source='management'", (h.key,))[0][0]
+    delegation_before = rows("SELECT count(*) FROM work_events WHERE project_id=? AND source='manager_worker'", (h.key,))[0][0]
     h.api(route + "/pause", {"paused": True})
     for number in range(3):
         fixture.FIXTURE.emit(fixture.message(f"om_manager_batch_{number}", f"Owned FIFO batch instruction {number}"))
     fixture.wait_for(lambda: len(rows("SELECT id FROM manager_inputs WHERE project_id=? AND status='queued'", (h.key,))) == 3, "three inputs did not queue while paused")
     MODEL.script(
-        {"tool": "delegate", "arguments": {"instructions": "Complete batch-native-once and reply in the original topic."}},
+        {"tool": "delegate", "arguments": {"title": "Batch native fixture", "target_cli": "custom"}},
         {"wait": True, "tool": "worker_status", "arguments": {}},
         {"tool": "send_md", "arguments": {"to": "oc_fixture", "reply_to_message_id": "om_manager_batch_0", "text": "manager-batch-recovered-once"}},
         {"text": "Done."},
     )
     h.api(route + "/pause", {"paused": False})
-    fixture.wait_for(lambda: any("batch-native-once" in m["content"] for m in fixture.FIXTURE.messages), "real native batch delegation did not reply", timeout=55)
     fixture.wait_for(lambda: rows("SELECT id FROM manager_inputs WHERE project_id=? AND kind='worker' AND status='queued'", (h.key,)), "native receipts did not queue before batch finish", timeout=15)
     batch_ids = rows("SELECT id FROM manager_inputs WHERE project_id=? AND kind='user' AND json_extract(payload,'$.user_input.body') LIKE 'Owned FIFO batch instruction %' ORDER BY rowid", (h.key,))
     assert len(batch_ids) == 3
@@ -367,17 +412,16 @@ def run_checks(h):
         ) == [("complete",)]
     resumed = MODEL.requests[recovery_request]["messages"]
     assert resumed[:len(before_restart)] == before_restart, "recovery changed the persisted transcript prefix"
-    assert rows("SELECT count(*) FROM work_events WHERE project_id=? AND source='management'", (h.key,))[0][0] == delegation_before + 1
-    assert len([m for m in fixture.FIXTURE.messages if "batch-native-once" in m["content"]]) == 1
+    assert rows("SELECT count(*) FROM work_events WHERE project_id=? AND source='manager_worker'", (h.key,))[0][0] == delegation_before + 1
     assert len([m for m in fixture.FIXTURE.messages if "manager-batch-recovered-once" in m["content"]]) == 1
     assert rows("SELECT count(*) FROM manager_inputs WHERE project_id=? AND kind='worker' AND status='consumed' AND json_extract(payload,'$.semantic_task_success')='unconfirmed'", (h.key,))[0][0] >= 1
-    h.checks.append("FIFO inputs atomically owned; real native receipts do not preempt; fixture process loss resumes the transcript with one delegation/reply and consumes queued receipts")
+    h.checks.append("FIFO inputs atomically owned; real worker reports do not preempt; fixture process loss resumes the transcript with one delegation and reply")
 
     MODEL.script({"error": True, "repeat": True}, trigger="Exercise a manager provider outage.")
     fixture.FIXTURE.emit(fixture.message("om_manager_unavailable", "Exercise a manager provider outage."))
     fixture.wait_for(lambda: h.api(route + "/manager")["status"] in {"failed", "error", "attention", "unavailable"}, "provider outage not surfaced")
     assert h.api(route + "/models"), "deterministic model control unavailable during manager outage"
-    assert h.api(route)["project"]["generation"] == generation
+    assert rows("SELECT state FROM manager_workers WHERE generation=?", (generation,)) == [("ready",)]
     h.checks.append("provider outage surfaces status while native worker identity and deterministic model controls remain available")
 
     # Restart the daemon with its private database; completed external effects

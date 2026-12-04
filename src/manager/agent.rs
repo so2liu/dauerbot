@@ -70,10 +70,21 @@ fn claim(
     if inputs.is_empty() {
         return Ok(None);
     }
-    if inputs[0].2 == "proposal" {
-        inputs.truncate(1);
-    } else if let Some(index) = inputs.iter().position(|input| input.2 == "proposal") {
-        inputs.truncate(index);
+    match inputs[0].2.as_str() {
+        "proposal" => inputs.truncate(1),
+        "follow_up" => {
+            if let Some(index) = inputs.iter().position(|input| input.2 != "follow_up") {
+                inputs.truncate(index);
+            }
+        }
+        _ => {
+            if let Some(index) = inputs
+                .iter()
+                .position(|input| matches!(input.2.as_str(), "proposal" | "follow_up"))
+            {
+                inputs.truncate(index);
+            }
+        }
     }
     session::open(&tx, project, channel_id)?;
     if let Some((digest, memory)) = snapshot {
@@ -157,7 +168,14 @@ fn append_inputs(
                     .transpose()?
                     .unwrap_or(Value::Null);
                 attach_quote(c, project, origin.as_deref(), &mut data, &mut 24000)?;
-                let images = prepare_images(c, project, origin.as_deref(), &mut data)?;
+                let images = if kind == "follow_up" {
+                    let id = origin.as_deref().context("Follow-up notice is missing its original event")?;
+                    let event = work::event(c, project, id)?;
+                    data["user_input"] = json!({"body":event.payload["content"]});
+                    Vec::new()
+                } else {
+                    prepare_images(c, project, origin.as_deref(), &mut data)?
+                };
                 (source, images)
             };
             let envelope = event::event_envelope(&id, origin.as_deref(), &kind, data, source);
@@ -311,10 +329,10 @@ async fn drive_turn(
                 if let Some((digest, memory)) = snapshot {
                     session::sync_memory(&tx, &run.project, &key, &digest, &memory)?;
                 }
-                if !proposal_run(&tx, &run.run)? {
+                if !proposal_run(&tx, &run.run)? && !tools::follow_up_only(&tx, &run.run)? {
                     let wake = tx.prepare(
                         "SELECT id,origin_event_id,kind,payload FROM manager_inputs
-                         WHERE project_id=? AND channel_id=? AND status='queued' AND signal='wake' AND kind!='proposal'
+                         WHERE project_id=? AND channel_id=? AND status='queued' AND signal='wake' AND kind NOT IN ('proposal','follow_up')
                          ORDER BY rowid LIMIT 32",
                     )?.query_map(params![run.project,key], |row| {
                         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
@@ -1362,6 +1380,10 @@ mod tests {
         let (first, other): (String, String) = app
             .db
             .sync(|c| {
+                c.execute(
+                    "UPDATE projects SET agent='custom',extra_args='[\"/bin/echo\"]' WHERE id=?",
+                    [&project.id],
+                )?;
                 let first: String = c.query_row(
                     "SELECT id FROM work_events WHERE source_id='om_first'",
                     [],
@@ -1385,8 +1407,8 @@ mod tests {
             .send(reply(
                 Value::Null,
                 json!([
-                    {"id":"bad","type":"function","function":{"name":"delegate","arguments":json!({"instructions":"foreign","source_event_id":other}).to_string()}},
-                    {"id":"good","type":"function","function":{"name":"delegate","arguments":json!({"instructions":"for first","source_event_id":first}).to_string()}}
+                    {"id":"bad","type":"function","function":{"name":"delegate","arguments":json!({"title":"Foreign","source_event_id":other}).to_string()}},
+                    {"id":"good","type":"function","function":{"name":"delegate","arguments":json!({"title":"First topic","source_event_id":first}).to_string()}}
                 ]),
             ))
             .unwrap();
