@@ -72,15 +72,25 @@ fn open_task_dir(
     run: &str,
     create: bool,
 ) -> Result<File> {
+    for name in [project, generation, run] {
+        component(name)?;
+    }
+    open_dir(data, &[".dauerbot", "workers", generation, run], create)
+}
+
+pub(crate) fn create_ticket_dir(data: &Path, ticket: &str) -> Result<()> {
+    component(ticket)?;
+    open_dir(data, &[".dauerbot", "tickets", ticket], true)?;
+    Ok(())
+}
+
+fn open_dir(data: &Path, names: &[&str], create: bool) -> Result<File> {
     let mut dir = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
         .open(data)?;
-    for name in [project, generation, run] {
-        component(name)?;
-    }
-    for name in [".dauerbot", "workers", generation, run] {
-        let name = CString::new(name)?;
+    for name in names {
+        let name = CString::new(*name)?;
         if create {
             // Existing directories must still pass the no-follow open below.
             let made = unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) };
@@ -97,34 +107,174 @@ fn open_task_dir(
 }
 
 fn task_file(
-    data: &Path,
     worker: &Project,
     run: &str,
-    instructions: &str,
+    ticket_id: Option<&str>,
+    note: Option<&str>,
+    verbatim_request: &str,
+    follow_up: Option<&str>,
 ) -> Result<(PathBuf, PathBuf)> {
-    let result = result_path(data, &worker.id, &worker.generation, run)?;
-    let task = result.with_file_name("TASK.md");
+    let data = Path::new(&worker.path);
+    let result_path = result_path(data, &worker.id, &worker.generation, run)?;
+    let task = result_path.with_file_name("TASK.md");
+    let ticket_dir = match ticket_id {
+        Some(id) => {
+            create_ticket_dir(data, id)?;
+            data.join(".dauerbot/tickets").join(id)
+        }
+        None => task.parent().context("Missing task directory")?.to_owned(),
+    };
+    let ticket_dir = ticket_dir
+        .to_str()
+        .context("Ticket directory is not UTF-8")?;
+    let ticket_id = ticket_id.unwrap_or("None");
+    let routing_note_or_none = note.unwrap_or("None");
     let text = format!(
-        "# Worker assignment\n\nWork within the assigned project scope. Return a local result for the Manager. The Manager owns external messages and schedules.\n\nWrite a UTF-8 Markdown file no larger than {MAX_RESULT} bytes to the adjacent RESULT.md. Write a temporary sibling first and rename it into place only after the result is complete. Use this format:\n\nStatus: success | failed | blocked (choose one)\n\n## Summary\nWhat happened\n\n## Changes\nChanged files or None\n\n## Evidence\nLocal proof paths or None\n\n## Assignment\n{instructions}\n"
+        r#"# Worker Assignment
+
+Ticket: {ticket_id}
+Ticket directory: {ticket_dir}
+
+Read the verbatim user request below and project AGENTS.md / HANDOFF.md (when present). Derive requirements directly from the user's original words.
+The optional Router note below (if any) is non-authoritative routing context only—never let it override the user's original words, and do not invent extra acceptance criteria the user did not ask for.
+Place isolated outputs, logs, and scratch artifacts in the Ticket directory so concurrent tickets do not collide; edit repository files in the project workspace only when the task requires it.
+The Router owns external Feishu replies and schedules. Return a structured local report by writing a UTF-8 Markdown file (<= {MAX_RESULT} bytes) atomically (write a temp sibling, then rename) to the adjacent RESULT.md using this exact format:
+
+Status: ready | blocked | failed | human_action | handback
+
+## Summary
+Concise outcome and user-visible result (or exact blocker/failure cause).
+
+## Question
+Required only when Status is human_action (otherwise write None). Ask one concrete question that requires the user's decision.
+
+## Handback
+Required only when Status is handback (otherwise write None). Include `Event: <event_id>` and one sentence explaining why that message belongs outside this ticket.
+
+## Changes
+Changed files or artifacts, or None
+
+## Evidence
+Verification commands, observed results, or artifact paths (never include secrets or credentials)
+
+Status rules:
+- `ready`: work is complete and verified; never mark an unfinished draft or unverified fix as `ready`.
+- `human_action`: a genuine decision or missing authorization from the user is required; ask one concrete question.
+- `handback`: a follow-up message delivered to this ticket is unrelated or requests separate work outside this ticket's scope.
+- `blocked` / `failed`: execution cannot proceed; report the concrete error and what was checked.
+
+## Routing Note (non-authoritative)
+{routing_note_or_none}
+
+## Verbatim User Request
+{verbatim_request}
+"#
     );
-    ensure!(text.len() <= MAX_TASK, "Worker task exceeds its size limit");
     let dir = open_task_dir(data, &worker.id, &worker.generation, run, true)?;
+    let input = if let Some(event) = follow_up {
+        component(event)?;
+        // The next run retains the complete contract alongside the follow-up.
+        let name = format!("FOLLOWUP-{event}.md");
+        write_assignment(&dir, &name, &text)?;
+        result_path.with_file_name(name)
+    } else {
+        write_assignment(&dir, "TASK.md", &text)?;
+        task
+    };
+    Ok((input, result_path))
+}
+
+fn write_assignment(dir: &File, name: &str, text: &str) -> Result<()> {
+    ensure!(text.len() <= MAX_TASK, "Worker task exceeds its size limit");
     let mut file = at(
-        &dir,
-        &CString::new("TASK.md")?,
+        dir,
+        &CString::new(name)?,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         0o600,
     )?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
-    Ok((task, result))
+    Ok(())
+}
+
+async fn prepare_assignment(
+    app: &App,
+    worker: &Project,
+    run: &str,
+    event: &work::Event,
+) -> Result<(PathBuf, PathBuf, Option<String>)> {
+    let ticket = event.payload["ticket_id"].as_str();
+    let follow_up = event.payload["origin_event_id"]
+        .as_str()
+        .filter(|_| event.payload["direct_follow_up"] == true);
+    let mut request = if ticket.is_some() {
+        manager::verbatim(app, worker, event).await
+    } else {
+        manager::body(app, worker, event).await
+    }
+    .context("Preparing the verbatim request")?;
+    if let Some(ticket) = ticket {
+        let ticket = ticket.to_owned();
+        let original: String = app
+            .db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT origin_event_id FROM tickets WHERE id=?",
+                    [ticket],
+                    |r| r.get(0),
+                )?)
+            })
+            .await?;
+        if event.payload["origin_event_id"] != original {
+            let mut origin = event.clone();
+            origin.payload["origin_event_id"] = json!(original);
+            let scope = manager::verbatim(app, worker, &origin)
+                .await
+                .context("Reading the original ticket request")?;
+            request.push_str(&format!(
+                "\n<original_ticket_request>\n{scope}\n</original_ticket_request>"
+            ));
+        }
+    }
+    let (task, result) = task_file(
+        worker,
+        run,
+        ticket,
+        event.payload["routing_note"].as_str(),
+        &request,
+        follow_up,
+    )
+    .context("Writing the worker assignment")?;
+    Ok((task, result, follow_up.map(str::to_owned)))
 }
 
 #[cfg(test)]
-pub(crate) async fn fixture_assignment(app: &App, worker: &Project, event: &work::Event) -> Result<PathBuf> {
-    let instructions = manager::body(app, worker, event).await?;
-    let (task, _) = task_file(Path::new(&worker.path), worker, "fixture-run", &instructions)?;
-    Ok(task)
+pub(crate) async fn fixture_assignment(
+    app: &App,
+    worker: &Project,
+    event: &work::Event,
+) -> Result<PathBuf> {
+    Ok(prepare_assignment(app, worker, "fixture-run", event)
+        .await?
+        .0)
+}
+
+fn follow_up_prompt(followup_path: &Path, result_path: &Path, event_id: &str) -> Result<String> {
+    let followup_path = followup_path
+        .to_str()
+        .context("Worker follow-up path is not UTF-8")?;
+    let result_path = result_path
+        .to_str()
+        .context("Worker result path is not UTF-8")?;
+    ensure!(
+        !followup_path.chars().any(char::is_control),
+        "Worker path contains control characters"
+    );
+    let followup_path = json!(followup_path);
+    let result_path = json!(result_path);
+    Ok(format!(
+        "New follow-up message from the user on this ticket's thread is saved at {followup_path}. Read it verbatim. If it belongs to this ticket, follow it directly and update {result_path} when done. If it is outside this ticket's scope or requests a separate task, do not execute it—write Status: handback in {result_path} with `Event: {event_id}` and a one-sentence reason under `## Handback`."
+    ))
 }
 
 fn prompt(task: &Path, result: &Path) -> Result<String> {
@@ -178,35 +328,82 @@ impl std::fmt::Display for VisibleBlocker {
 
 impl std::error::Error for VisibleBlocker {}
 
+fn fatal_provider_error(screen: &str) -> Option<String> {
+    const INDICATORS: &[&str] = &[
+        "404 not found",
+        "knows no model",
+        "model_not_found",
+        "invalid model",
+        "unauthorized",
+        "invalid api key",
+    ];
+    screen
+        .lines()
+        .rev()
+        .filter(|line| !line.trim().is_empty())
+        .take(8)
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            let indicator = INDICATORS
+                .iter()
+                .find(|indicator| lower.contains(**indicator))?;
+            if matches!(*indicator, "unauthorized" | "invalid api key") {
+                // Authentication diagnostics sometimes echo key material.
+                let start = lower.find(indicator)?;
+                return Some(line[start..start + indicator.len()].to_owned());
+            }
+            let (safe, _) = crate::manager_context::clean(line.trim());
+            Some(safe.trim().chars().take(400).collect())
+        })
+}
+
+#[derive(Debug)]
+struct ProviderFailure(String);
+
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ProviderFailure {}
+
+async fn terminal_screen(cfg: &Config, worker: &Project) -> Result<(String, Value)> {
+    let raw = herdr::screen(cfg, worker, 16).await?;
+    let observed = herdr::observe(cfg, worker).await?;
+    manager_workers::check_plain_target(worker, &observed)?;
+    Ok((herdr::terminal_control::present_screen(&raw).0, observed))
+}
+
 pub(crate) async fn dispatch(
     app: &App,
     cfg: &Config,
     worker: &Project,
     run: &work::Run,
 ) -> Result<bool> {
-    let assignment: Result<_> = async {
+    let preflight: Result<_> = async {
         let project = worker.id.clone();
         let id = run.event_id.clone();
-        let event = app.db.call(move |c| work::event(c, &project, &id)).await?;
-        let instructions = manager::body(app, worker, &event).await?;
-        task_file(Path::new(&worker.path), worker, &run.id, &instructions)
-    }
-    .await;
-    let preflight: Result<_> = async {
-        let (task, result) = assignment?;
-        let text = prompt(&task, &result)?;
+        let event = app
+            .db
+            .call(move |c| work::event(c, &project, &id))
+            .await
+            .context("Reading the worker assignment")?;
+        let (task, result, follow_up) = prepare_assignment(app, worker, &run.id, &event).await?;
+        let text = match follow_up.as_deref() {
+            Some(event) => follow_up_prompt(&task, &result, event),
+            None => prompt(&task, &result),
+        }
+        .context("Preparing terminal input")?;
         let observed = tokio::time::timeout(TERMINAL_TIMEOUT, async {
-            let mut record = herdr::observe(cfg, worker).await?;
+            let record = herdr::observe(cfg, worker).await?;
             manager_workers::check_plain_target(worker, &record)?;
-            if matches!(
-                record["status"]["state"].as_str(),
-                None | Some("" | "unknown")
-            ) {
-                if visible_blocker(&herdr::screen(cfg, worker, 12).await?) {
-                    return Err(VisibleBlocker.into());
-                }
-                record = herdr::observe(cfg, worker).await?;
-                manager_workers::check_plain_target(worker, &record)?;
+            let (screen, record) = terminal_screen(cfg, worker).await?;
+            if let Some(reason) = fatal_provider_error(&screen) {
+                return Err(ProviderFailure(reason).into());
+            }
+            if visible_blocker(&screen) {
+                return Err(VisibleBlocker.into());
             }
             ensure!(
                 !matches!(
@@ -217,15 +414,18 @@ pub(crate) async fn dispatch(
             );
             Ok::<_, anyhow::Error>(record)
         })
-        .await??;
-        let pane = herdr::ExecutionRef::from_project(worker)?.pane_id;
+        .await
+        .context("Verifying terminal readiness timed out")?
+        .context("Verifying terminal readiness")?;
+        let pane = herdr::ExecutionRef::from_project(worker)
+            .context("Resolving the owned terminal")?
+            .pane_id;
         Ok((pane, text, observed["state_change_seq"].as_i64()))
     }
     .await;
-    let (status, reason, seq) = match preflight {
+    let (status, reason, seq, fatal) = match preflight {
         Ok((pane, text, seq)) => {
-            // Submit a single literal text-and-Enter operation. The caller owns
-            // the project lock; no polling or undisclosed input retries occur.
+            // The project lock admits one literal submission without input retries.
             match tokio::time::timeout(
                 TERMINAL_TIMEOUT,
                 herdr::rpc(
@@ -236,56 +436,87 @@ pub(crate) async fn dispatch(
             )
             .await
             {
-                Ok(Ok(_)) => ("submitted", "", seq),
+                Ok(Ok(_)) => ("submitted", String::new(), seq, false),
                 _ => (
                     "uncertain",
-                    "Terminal task input may have been submitted; inspect this attempt before retrying",
-                    seq,
+                    "Terminal task input may have been submitted; inspect this attempt before retrying".into(),
+                    seq, false,
                 ),
             }
         }
-        Err(error) if error.is::<VisibleBlocker>() => (
+        Err(error) => (
             "failed",
-            "The terminal shows a native login, trust, or quota prompt",
+            diagnostic(&error),
             None,
-        ),
-        Err(_) => (
-            "failed",
-            "Could not prepare the task file or verify terminal readiness",
-            None,
+            error.is::<ProviderFailure>(),
         ),
     };
     let id = run.id.clone();
+    let worker = worker.clone();
     app.db
         .call(move |c| {
             if status == "submitted" {
                 work::submission_sequence(c, &id, seq)?;
             }
-            work::delivery(c, &id, status, reason, db::now())
+            work::delivery(c, &id, status, &reason, db::now())?;
+            if fatal {
+                manager_workers::fail(c, &worker.id, &worker.generation, &reason)?;
+            }
+            Ok(())
         })
         .await?;
     Ok(status == "submitted")
 }
 
+pub(crate) fn diagnostic(error: &anyhow::Error) -> String {
+    crate::manager_context::clean(&format!("{error:#}"))
+        .0
+        .chars()
+        .take(800)
+        .collect()
+}
+
 fn parse_result(text: &str) -> Option<Value> {
     let (header, rest) = text.split_once("## Summary\n")?;
-    let status = header
+    let status = match header
         .lines()
         .find_map(|line| line.strip_prefix("Status: "))?
-        .trim();
-    if !matches!(status, "success" | "failed" | "blocked") {
-        return None;
-    }
+        .trim()
+    {
+        "success" | "ready" => "ready",
+        status @ ("blocked" | "failed" | "human_action" | "handback") => status,
+        _ => return None,
+    };
     let (summary, tail) = rest.split_once("## Changes\n")?;
     let (changes, evidence) = tail.split_once("## Evidence\n")?;
+    let (summary, handback) = summary.split_once("## Handback\n").unwrap_or((summary, ""));
+    let (summary, question) = summary.split_once("## Question\n").unwrap_or((summary, ""));
     let (summary, changes, evidence) = (summary.trim(), changes.trim(), evidence.trim());
     if [summary, changes, evidence].contains(&"") {
         return None;
     }
-    Some(
-        json!({"status":"reported","reported_status":status,"summary":summary,
-        "changes":changes,"evidence":evidence}),
-    )
+    let clean = |text: &str| crate::manager_context::clean(text.trim()).0;
+    let mut result = json!({"status":"reported","reported_status":status,"summary":clean(summary),
+        "changes":clean(changes),"evidence":clean(evidence)});
+    if status == "human_action" {
+        let question = question.trim();
+        if question.is_empty() || question.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        result["question"] = json!(clean(question));
+    }
+    if status == "handback" {
+        let mut lines = handback.trim().lines();
+        let event = lines.next()?.strip_prefix("Event: ")?.trim();
+        component(event).ok()?;
+        let reason = lines.collect::<Vec<_>>().join(" ");
+        if reason.trim().is_empty() {
+            return None;
+        }
+        result["handback_event"] = json!(event);
+        result["handback_reason"] = json!(clean(&reason));
+    }
+    Some(result)
 }
 
 fn read_result(data: &Path, worker: &Project, run: &str) -> Option<Value> {
@@ -316,7 +547,8 @@ struct Candidate {
     status: String,
     updated_at: i64,
     seq: Option<i64>,
-    missing_report: bool,
+    report_status: Option<String>,
+    ticketed: bool,
     row: i64,
 }
 
@@ -333,13 +565,14 @@ fn pending_results(c: &Connection, worker: &Project) -> Result<Vec<Candidate>> {
         .unwrap_or(0);
     let mut statement = c.prepare(
         "SELECT r.id,r.event_id,r.status,r.updated_at,r.native_seq,
-                COALESCE(json_extract(e.payload,'$.worker_result.run_id')=r.id AND
-                json_extract(e.payload,'$.worker_result.status')='result_missing',0), r.rowid FROM work_runs r
+                CASE WHEN json_extract(e.payload,'$.worker_result.run_id')=r.id
+                    THEN json_extract(e.payload,'$.worker_result.status') END, r.rowid, r.ticket_id IS NOT NULL FROM work_runs r
          JOIN work_events e ON e.id=r.event_id
          WHERE r.project_id=? AND r.generation=? AND r.rowid>? AND e.source='manager_worker'
            AND r.status IN ('submitted','running','settled','failed','uncertain')
            AND (json_extract(e.payload,'$.worker_result.run_id') IS NOT r.id
-                OR json_extract(e.payload,'$.worker_result.status')='result_missing')
+                OR json_extract(e.payload,'$.worker_result.status')='result_missing'
+                OR (r.status IN ('submitted','running') AND json_extract(e.payload,'$.worker_result.reported_status')='human_action'))
            AND NOT EXISTS(SELECT 1 FROM work_runs newer WHERE newer.event_id=e.id AND newer.rowid>r.rowid)
          ORDER BY r.rowid LIMIT 12",
     )?;
@@ -352,8 +585,9 @@ fn pending_results(c: &Connection, worker: &Project) -> Result<Vec<Candidate>> {
                     status: r.get(2)?,
                     updated_at: r.get(3)?,
                     seq: r.get(4)?,
-                    missing_report: r.get(5)?,
+                    report_status: r.get(5)?,
                     row: r.get(6)?,
+                    ticketed: r.get(7)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -404,46 +638,51 @@ pub(crate) async fn collect(
         .db
         .call(move |c| pending_results(c, &worker_copy))
         .await?;
-    let mut screen = None;
-    let mut inspected = false;
+    let screen = if observed.is_some() && !candidates.is_empty() {
+        tokio::time::timeout(TERMINAL_TIMEOUT, terminal_screen(cfg, worker))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|(screen, _)| screen)
+    } else {
+        None
+    };
     for candidate in candidates {
         let now = db::now();
         let report = read_result(Path::new(&worker.path), worker, &candidate.run);
-        if candidate.missing_report && report.is_none() {
+        let awaiting = matches!(candidate.status.as_str(), "submitted" | "running");
+        let fatal = if (awaiting || candidate.status == "uncertain") && report.is_none() {
+            screen.as_deref().and_then(fatal_provider_error)
+        } else {
+            None
+        };
+        if candidate.report_status.as_deref() == Some("result_missing")
+            && report.is_none()
+            && fatal.is_none()
+        {
             continue;
         }
         let released = now - candidate.updated_at >= 2_000
             && can_release(observed, candidate.seq, report.is_some());
-        let awaiting = matches!(candidate.status.as_str(), "submitted" | "running");
         let timed_out = awaiting && !released && now - candidate.updated_at >= RESULT_WAIT_MS;
-        if awaiting && !released && !timed_out {
+        let question = report
+            .as_ref()
+            .is_some_and(|r| r["reported_status"] == "human_action");
+        if awaiting && !released && !timed_out && !question && fatal.is_none() {
             continue;
         }
         if report.is_none() && candidate.status == "settled" && now - candidate.updated_at < 2_000 {
             continue;
         }
-        if !inspected && observed.is_some() {
-            inspected = true;
-            let capture = async {
-                let raw = herdr::screen(cfg, worker, 16).await?;
-                manager_workers::check_plain_target(worker, &herdr::observe(cfg, worker).await?)?;
-                Ok::<_, anyhow::Error>(raw)
-            };
-            screen = tokio::time::timeout(TERMINAL_TIMEOUT, capture)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(|raw| {
-                    herdr::terminal_control::present_screen(&raw)
-                        .0
-                        .chars()
-                        .take(1500)
-                        .collect::<String>()
-                });
-        }
-        let mut result = report.unwrap_or_else(|| json!({
-            "status":"result_missing","reason":"No bounded, complete RESULT.md was available for this attempt"
-        }));
+        let mut result = match (report, &fatal) {
+            (Some(report), _) => report,
+            (_, Some(reason)) => {
+                json!({"status":"reported","reported_status":"failed","summary":reason})
+            }
+            _ => {
+                json!({"status":"result_missing","reason":"No bounded, complete RESULT.md was available for this attempt"})
+            }
+        };
         result["run_id"] = json!(candidate.run);
         result["path"] = json!(result_path(
             Path::new(&worker.path),
@@ -451,48 +690,135 @@ pub(crate) async fn collect(
             &worker.generation,
             &candidate.run
         )?);
-        result["terminal_excerpt"] = json!(screen);
+        if screen.is_some() && !candidate.ticketed {
+            result["terminal_excerpt"] = json!(screen.as_deref().map(|text| {
+                crate::manager_context::clean(text)
+                    .0
+                    .chars()
+                    .take(1500)
+                    .collect::<String>()
+            }));
+        }
         result["semantic_task_success"] = json!("unconfirmed");
         let project = worker.id.clone();
+        let generation = worker.generation.clone();
         app.db.call(move |c| {
             let tx = c.unchecked_transaction()?;
-            let changed = tx.execute(
-                "UPDATE work_events SET payload=json_set(payload,'$.worker_result',json(?))
-                 WHERE project_id=? AND id=? AND (json_extract(payload,'$.worker_result.run_id') IS NOT ?
-                     OR json_extract(payload,'$.worker_result.status')='result_missing')
-                   AND (SELECT id FROM work_runs WHERE event_id=work_events.id ORDER BY rowid DESC LIMIT 1)=?",
-                params![result.to_string(),project,candidate.event,candidate.run,candidate.run],
-            )?;
-            if changed == 1 && timed_out {
-                work::delivery(&tx,&candidate.run,"uncertain",
-                    "Timed out waiting for reliable terminal or file completion evidence; verify this attempt before retrying",now)?;
-            } else if changed == 1 && released && awaiting {
-                tx.execute("UPDATE work_runs SET status='settled',finished_at=?,updated_at=?
-                    WHERE id=? AND status IN ('submitted','running')", params![now,now,candidate.run])?;
-                tx.execute("UPDATE work_events SET status='delivered',updated_at=? WHERE id=? AND status='submitted'",
-                    params![now,candidate.event])?;
+            let run = work::run(&tx, &project, &candidate.run)?;
+            if run.status == "cancelled" {
+                return Ok(());
             }
-            if changed == 1 {
-                // Publish the changed attempt directly, even when enough
-                // newer runs exist to hide it from the recent inventory.
-                let event = work::event(&tx, &project, &candidate.event)?;
-                let run = work::run(&tx, &project, &candidate.run)?;
-                let report_status = result["status"].as_str().unwrap_or("result_missing");
-                let stamp = format!("{}:{report_status}", run.status);
-                manager::observation(
-                    &tx, &project, "worker_run", &run.id, &stamp,
-                    event.payload["origin_event_id"].as_str(),
-                    &json!({"kind":"worker_run","run_id":run.id,"event_id":event.id,
-                        "worker_generation":run.generation,"delivery_status":run.status,
-                        "error":run.error,"worker_report":result,"semantic_task_success":"unconfirmed"}),
+            let event = work::event(&tx, &project, &candidate.event)?;
+            if let Some(reason) = &fatal {
+                tx.execute(
+                    "UPDATE work_runs SET status='failed',error=?,finished_at=?,updated_at=? WHERE id=?",
+                    params![reason,now,run.id],
                 )?;
-                manager::worker_changed(&tx, &project)?;
+                tx.execute("UPDATE work_events SET status='failed',error=?,updated_at=? WHERE id=?",
+                    params![reason,now,event.id])?;
+                tx.execute("UPDATE work_tasks SET status='failed',updated_at=? WHERE id=?",
+                    params![now,run.task_id])?;
+            } else if timed_out {
+                work::delivery(&tx,&run.id,"uncertain",
+                    "Timed out waiting for reliable terminal or file completion evidence; verify this attempt before retrying",now)?;
+            } else if released && awaiting && run.status == candidate.status {
+                tx.execute("UPDATE work_runs SET status='settled',finished_at=?,updated_at=?
+                    WHERE id=? AND status IN ('submitted','running')", params![now,now,run.id])?;
+                tx.execute("UPDATE work_events SET status='delivered',updated_at=? WHERE id=? AND status='submitted'",
+                    params![now,event.id])?;
+            }
+            if candidate.report_status.as_deref() != Some("reported") {
+                record_report(&tx, event, &run, result)?;
             }
             tx.commit()?;
+            if let Some(reason) = &fatal {
+                manager_workers::fail(c, &project, &generation, reason)?;
+            }
             Ok(())
         }).await?;
     }
     Ok(())
+}
+
+fn record_report(
+    c: &Connection,
+    event: work::Event,
+    run: &work::Run,
+    mut result: Value,
+) -> Result<()> {
+    let latest = c.query_row(
+        "SELECT id FROM work_runs WHERE event_id=? ORDER BY rowid DESC LIMIT 1",
+        [&event.id],
+        |r| r.get::<_, String>(0),
+    )?;
+    if latest != run.id {
+        return Ok(());
+    }
+    if let Some(ticket) = &run.ticket_id {
+        let latest_ticket_run: String = c.query_row(
+            "SELECT id FROM work_runs WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1",
+            [ticket],
+            |r| r.get(0),
+        )?;
+        if latest_ticket_run == run.id {
+            let status = result["reported_status"].as_str().unwrap_or_default();
+            match status {
+                "ready" => crate::tickets::report(c, ticket, "ready", None, None)?,
+                "blocked" | "failed" => {
+                    crate::tickets::report(c, ticket, status, None, result["summary"].as_str())?
+                }
+                "human_action" => crate::tickets::report(
+                    c,
+                    ticket,
+                    "waiting_human",
+                    result["question"].as_str(),
+                    None,
+                )?,
+                "handback" => {
+                    let event_id = result["handback_event"]
+                        .as_str()
+                        .context("Missing handback event")?;
+                    let reason = result["handback_reason"]
+                        .as_str()
+                        .context("Missing handback reason")?;
+                    if manager::handback(c, &event, event_id, reason)? {
+                        crate::tickets::report(c, ticket, "idle", None, None)?;
+                    } else {
+                        result["reported_status"] = json!("failed");
+                        result["summary"] =
+                            json!("Handback did not identify the follow-up delivered to this run");
+                        crate::tickets::report(
+                            c,
+                            ticket,
+                            "failed",
+                            None,
+                            result["summary"].as_str(),
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    c.execute(
+        "UPDATE work_events SET payload=json_set(payload,'$.worker_result',json(?)) WHERE id=?",
+        params![result.to_string(), event.id],
+    )?;
+    let run = work::run(c, &event.project_id, &run.id)?;
+    let report_status = result["status"].as_str().unwrap_or("result_missing");
+    let stamp = format!("{}:{report_status}", run.status);
+    manager::observation(
+        c,
+        &event.project_id,
+        "worker_run",
+        &run.id,
+        &stamp,
+        event.payload["origin_event_id"].as_str(),
+        &json!({"kind":"worker_run","run_id":run.id,"event_id":event.id,"ticket_id":run.ticket_id,
+            "worker_generation":run.generation,"delivery_status":run.status,"error":run.error,
+            "worker_report":result,"semantic_task_success":"unconfirmed"}),
+    )?;
+    manager::worker_changed(c, &event.project_id)
 }
 
 #[cfg(test)]
@@ -509,6 +835,62 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::UnixListener,
     };
+
+    #[test]
+    fn structured_result_requires_question_and_exact_handback_event() {
+        let report = |status: &str, middle: &str| {
+            parse_result(&format!(
+                "Status: {status}\n\n## Summary\nOutcome\n{middle}\n## Changes\nNone\n\n## Evidence\nCheck"
+            ))
+        };
+        for (status, expected) in [
+            ("ready", "ready"),
+            ("success", "ready"),
+            ("blocked", "blocked"),
+            ("failed", "failed"),
+        ] {
+            assert_eq!(report(status, "").unwrap()["reported_status"], expected);
+        }
+        assert!(report("human_action", "## Question\nNone").is_none());
+        assert_eq!(
+            report("human_action", "## Question\nWhich branch?").unwrap()["question"],
+            "Which branch?"
+        );
+        assert!(report("handback", "## Handback\nEvent: unrelated").is_none());
+        assert!(
+            report(
+                "handback",
+                "## Handback\nEvent: ../../escape\nSeparate task."
+            )
+            .is_none()
+        );
+        let handback = report("handback", "## Handback\nEvent: event-1\nSeparate task.").unwrap();
+        assert_eq!(handback["handback_event"], "event-1");
+        assert_eq!(handback["handback_reason"], "Separate task.");
+    }
+
+    #[test]
+    fn fatal_provider_diagnostic_keeps_cause_and_preflight_phase() {
+        let cause = fatal_provider_error(
+            "Thinking\nError: 404 Not Found, provider knows no model gpt-stale\n",
+        )
+        .unwrap();
+        assert!(cause.contains("404 Not Found") && cause.contains("gpt-stale"));
+        assert!(fatal_provider_error("HTTP 503: temporarily unavailable").is_none());
+        let secret = "unpublished-fixture-key";
+        assert!(
+            !fatal_provider_error(&format!("invalid api key: {secret}"))
+                .unwrap()
+                .contains(secret)
+        );
+        let failure = anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
+            .context("Writing the worker assignment");
+        let message = diagnostic(&failure);
+        assert!(
+            message.contains("Writing the worker assignment")
+                && message.contains("permission denied")
+        );
+    }
 
     #[tokio::test]
     async fn non_mcp_cli_receives_task_and_returns_result_through_owned_terminal() {
@@ -659,7 +1041,7 @@ mv "$2.new" "$2"
             .unwrap();
         assert_eq!(event.status, "delivered");
         let reported = &event.payload["worker_result"];
-        assert_eq!(reported["reported_status"], "success");
+        assert_eq!(reported["reported_status"], "ready");
         assert_eq!(reported["semantic_task_success"], "unconfirmed");
         assert_eq!(reported["terminal_excerpt"], "Fixture result written");
         app.db.sync(|c| {

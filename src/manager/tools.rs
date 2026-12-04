@@ -8,10 +8,11 @@ pub(super) struct ToolCall {
     pub arguments: Value,
 }
 
-pub(super) const NAMES: [&str; 11] = [
+pub(super) const NAMES: [&str; 12] = [
     "read_file",
     "write_file",
     "delegate",
+    "stop_ticket",
     "worker_status",
     "steer_worker",
     "send_md",
@@ -29,6 +30,8 @@ struct SendText {
     text: String,
     reply_to_message_id: Option<String>,
     intent: Option<ReplyIntent>,
+    purpose: Option<Purpose>,
+    ticket_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +41,8 @@ struct SendFile {
     path: String,
     reply_to_message_id: Option<String>,
     intent: Option<ReplyIntent>,
+    purpose: Option<Purpose>,
+    ticket_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -47,12 +52,48 @@ enum ReplyIntent {
     Result,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Purpose {
+    Ack,
+    Result,
+    Attention,
+    Answer,
+    #[default]
+    Notice,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DelegateArgs {
-    instructions: String,
+    title: String,
+    note: Option<String>,
     target_cli: Option<String>,
     source_event_id: Option<String>,
+    ticket_id: Option<String>,
+}
+
+impl DelegateArgs {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.title.trim().is_empty() && self.title.chars().count() <= 120,
+            "title must contain 1 to 120 characters"
+        );
+        if let Some(note) = &self.note {
+            ensure!(
+                note.chars().count() <= 120 && note.split_whitespace().count() <= 30,
+                "note must contain at most 120 Unicode characters and 30 words"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopArgs {
+    ticket_id: String,
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,10 +170,17 @@ async fn perform(
     let lock = app.project_lock(&ctx.project).await;
     let guard = lock.clone().lock_owned().await;
     let context = ctx.clone();
+    let tool_name = call.name.clone();
     let approved_proposal = app
         .db
         .call(move |c| {
             valid(c, &context)?;
+            if !matches!(tool_name.as_str(), "delegate" | "stop_ticket") {
+                ensure!(
+                    !follow_up_only(c, &context.run)?,
+                    "Only stop_ticket is allowed for follow-up notices"
+                );
+            }
             proposal_run(c, &context.run)
         })
         .await?;
@@ -158,69 +206,58 @@ async fn perform(
             })
             .await?
         }
-        "delegate" | "steer_worker" => {
-            let steer = call.name == "steer_worker";
-            let (instructions, target_cli, source_event_id, generation) = if steer {
-                let args: SteerArgs = serde_json::from_value(call.arguments)?;
-                (args.instructions, None, None, args.generation)
-            } else {
-                let args: DelegateArgs = serde_json::from_value(call.arguments)?;
-                (
-                    args.instructions,
-                    args.target_cli,
-                    args.source_event_id,
-                    None,
-                )
-            };
+        "delegate" => {
+            let args: DelegateArgs = serde_json::from_value(call.arguments)?;
+            args.validate()?;
+            let context = ctx.clone();
+            let channel = channel.to_owned();
+            let request = effect.to_owned();
+            let scope = channel.clone();
+            let requested = args.source_event_id.clone();
+            let attach = args.ticket_id.clone();
+            let (origin, existing_agent) = app
+                .db
+                .call(move |c| {
+                    let p = valid(c, &context)?;
+                    let origin = delegation_source(
+                        c,
+                        &context,
+                        &scope,
+                        requested.as_deref(),
+                        approved_proposal,
+                    )?;
+                    let agent = if let Some(id) = attach {
+                        let ticket = tickets::get(c, &p.id, &scope, &id)?;
+                        ensure!(ticket.state != "stopped", "Ticket {id} is stopped");
+                        Some(tickets::agent(c, &id)?)
+                    } else {
+                        None
+                    };
+                    Ok((origin, agent))
+                })
+                .await?;
             ensure!(
-                !instructions.trim().is_empty(),
-                "Worker instructions are empty"
+                !approved_proposal || args.target_cli.is_none() && args.ticket_id.is_none(),
+                "Approved proposal must use its own request and current CLI"
             );
-            if steer
-                && (p.agent == "auto" || generation.as_ref().is_some_and(|g| g != &p.generation))
-            {
-                let generation = generation
-                    .context("Choose the running worker generation from worker_status")?;
-                let context = ctx.clone();
-                let target = generation.clone();
-                let task_run = app
-                    .db
-                    .call(move |c| {
-                        let parent = valid(c, &context)?;
-                        crate::manager_workers::authorize(c, &parent, &target, true)?;
-                        c.query_row(
-                            "SELECT id FROM work_runs
-                WHERE project_id=? AND generation=? AND status IN ('submitted','running')
-                ORDER BY rowid DESC LIMIT 1",
-                            params![parent.id, target],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()?
-                        .context("No active task is running on the selected worker")
-                    })
-                    .await?;
-                drop(guard);
-                return crate::manager_terminal::send(
-                    app,
-                    ctx,
-                    crate::manager_terminal::SendArgs {
-                        generation,
-                        task_run: Some(task_run),
-                        segments: vec![
-                            crate::herdr::terminal_control::Segment::Text { text: instructions },
-                            crate::herdr::terminal_control::Segment::Key {
-                                key: "enter".into(),
-                            },
-                        ],
-                    },
-                    effect,
-                )
-                .await;
-            }
             drop(guard);
-            let selected = if target_cli.is_some() || (!steer && p.agent == "auto") {
-                match crate::manager_workers::select(app, &p, target_cli.as_deref().unwrap_or("")).await? {
-                    crate::manager_workers::Selection::Target(agent) => Some(agent),
+            let agent = if let Some(agent) = existing_agent {
+                ensure!(
+                    args.target_cli
+                        .as_deref()
+                        .is_none_or(|target| target == agent),
+                    "Attached work must use this ticket's CLI"
+                );
+                agent
+            } else {
+                match crate::manager_workers::select(
+                    app,
+                    &p,
+                    args.target_cli.as_deref().unwrap_or(""),
+                )
+                .await?
+                {
+                    crate::manager_workers::Selection::Target(agent) => agent,
                     crate::manager_workers::Selection::Unavailable(mut result) => {
                         if result["catalog"].is_null() {
                             result["catalog"] = crate::manager_workers::catalog(&p).await;
@@ -228,67 +265,96 @@ async fn perform(
                         return Ok(result);
                     }
                 }
-            } else {
-                None
             };
             let _guard = lock.lock().await;
+            accept_delegation(app, ctx, args, &channel, &request, origin, agent).await
+        }
+        "steer_worker" => {
+            let args: SteerArgs = serde_json::from_value(call.arguments)?;
+            ensure!(
+                !args.instructions.trim().is_empty(),
+                "Worker instructions are empty"
+            );
+            let generation = args.generation.unwrap_or_else(|| p.generation.clone());
+            let legacy = generation == p.generation && p.agent != "auto";
             let context = ctx.clone();
+            let target = generation.clone();
             let request = effect.to_owned();
-            let origin_channel = channel.to_owned();
-            app.db.call(move|c|{
-      let tx=c.unchecked_transaction()?;let p=valid(&tx,&context)?;
-      ensure!(generation.as_ref().is_none_or(|g| g == &p.generation), "Legacy worker generation changed");
-      let run_origin=tx.query_row("SELECT origin_event_id FROM manager_runs WHERE id=?", [&context.run], |row| row.get::<_,Option<String>>(0))?;
-      let origin = if let Some(requested) = source_event_id.as_deref() {
-          ensure!(
-              !approved_proposal || run_origin.as_deref() == Some(requested),
-              "Approved proposal must use its own source_event_id"
-          );
-          let valid_source: bool = tx.query_row(
-              "SELECT EXISTS(SELECT 1 FROM manager_inputs i
-               JOIN work_events e ON e.id=i.origin_event_id AND e.project_id=i.project_id
-               WHERE i.project_id=? AND i.channel_id=? AND i.origin_event_id=?
-               AND i.kind!='worker' AND (i.kind!='proposal' OR ?))",
-              params![p.id, origin_channel, requested, approved_proposal],
-              |row| row.get(0),
-          )?;
-          ensure!(
-              valid_source,
-              "source_event_id must reference a trusted request in this channel"
-          );
-          Some(requested.to_owned())
-      } else {
-          run_origin
-      };
-      let proposal = origin.as_deref().map(|id| work::event(&tx, &p.id, id)).transpose()?
-        .filter(|event| event.source == "autonomy");
-      let instructions = if let Some(proposal) = &proposal {
-          ensure!(!steer && target_cli.is_none(), "Approved proposal must use the current worker");
-          ensure!(approved_origin(&tx, &p.id, &proposal.id)?, "Approved proposal authority changed");
-          if let Some(existing) = tx.query_row(
-              &format!("SELECT e.id FROM work_events e WHERE e.project_id=? AND e.source IN ('management','manager_worker')
-               AND json_extract(e.payload,'$.origin_event_id')=? AND NOT ({FAILED_BEFORE_SUBMISSION})
-               ORDER BY e.rowid LIMIT 1"),
-              params![p.id,proposal.id], |row| row.get::<_,String>(0)
-          ).optional()? {
-              let event = work::event(&tx, &p.id, &existing)?;
-              return Ok(json!({"event_id":existing,"status":event.status,"proposal_id":proposal.payload["proposal_id"]}));
-          }
-          proposal.payload["instructions"].as_str().context("Approved proposal instructions are missing")?
-      } else {
-          &instructions
-      };
-      if selected.is_some() {
-          crate::manager_workers::controls(&tx,&p)?;
-      }
-      let held=selected.is_none() && crate::cli_switch::latest(&tx,&p.id)?.as_ref().is_some_and(crate::cli_switch::blocks_worker);
-      ensure!(!steer||(p.terminal.is_some()&&p.ready),"Worker is not ready; delegate to wake it");
-      ensure!(!steer||!held,"Worker steering is held by a CLI transition");
-      let id=intent_for_worker(&tx,&p,&request,instructions,origin.as_deref(),steer,selected.as_deref().map(|agent| (agent,None)))?;
-      tx.execute("UPDATE work_events SET payload=json_set(payload,'$.origin_channel_id',?) WHERE id=?",params![origin_channel,id])?;
-      let event=work::event(&tx,&p.id,&id)?;tx.commit()?;
-      Ok(json!({"effect_id":request,"event_id":id,"status":if held{"held"}else{"queued"},"worker_agent":event.payload["expected_agent"],"generation":event.payload["target_generation"],"transition_id":event.payload["transition_id"],"work_queued":true,"assignment_pending":selected.is_some() && event.payload["target_generation"].is_null()}))
-    }).await
+            let instructions = args.instructions.clone();
+            let task_run = app
+                .db
+                .call(move |c| {
+                    let p = valid(c, &context)?;
+                    ensure!(!approved_proposal, "Approved proposal must use delegate");
+                    if legacy {
+                        ensure!(
+                            generation == p.generation && p.terminal.is_some() && p.ready,
+                            "Worker is not ready; delegate to wake it"
+                        );
+                        ensure!(
+                            !crate::cli_switch::latest(c, &p.id)?
+                                .as_ref()
+                                .is_some_and(crate::cli_switch::blocks_worker),
+                            "Worker steering is held by a CLI transition"
+                        );
+                        let origin: Option<String> = c.query_row(
+                            "SELECT origin_event_id FROM manager_runs WHERE id=?",
+                            [&context.run],
+                            |r| r.get(0),
+                        )?;
+                        let id = intent(c, &p, &request, &instructions, origin.as_deref(), true)?;
+                        return Ok(Err(id));
+                    }
+                    crate::manager_workers::authorize(c, &p, &generation, true)?;
+                    let active = work::active_execution_run(c, &p.id, &generation)?
+                        .filter(|run| matches!(run.status.as_str(), "submitted" | "running"))
+                        .context("No active task is running on the selected worker")?;
+                    ensure!(
+                        active.ticket_id.is_none(),
+                        "Use the ticket's topic to follow up"
+                    );
+                    Ok(Ok(active.id))
+                })
+                .await?;
+            match task_run {
+                Err(id) => Ok(json!({"event_id":id,"status":"queued","work_queued":true})),
+                Ok(task_run) => {
+                    drop(guard);
+                    crate::manager_terminal::send(
+                        app,
+                        ctx,
+                        crate::manager_terminal::SendArgs {
+                            generation: target,
+                            task_run: Some(task_run),
+                            segments: vec![
+                                crate::herdr::terminal_control::Segment::Text {
+                                    text: args.instructions,
+                                },
+                                crate::herdr::terminal_control::Segment::Key {
+                                    key: "enter".into(),
+                                },
+                            ],
+                        },
+                        effect,
+                    )
+                    .await
+                }
+            }
+        }
+        "stop_ticket" => {
+            let args: StopArgs = serde_json::from_value(call.arguments)?;
+            let context = ctx.clone();
+            let scope = channel.to_owned();
+            let id = args.ticket_id;
+            let ticket = app
+                .db
+                .call(move |c| {
+                    let p = valid(c, &context)?;
+                    tickets::get(c, &p.id, &scope, &id)
+                })
+                .await?;
+            let _guard = guard;
+            super::stop_ticket(app, &p, &ticket, args.reason.as_deref()).await
         }
         "worker_status" => {
             drop(guard);
@@ -307,6 +373,13 @@ async fn perform(
                     worker_snapshot(c, &current.id, &current.generation)
                 })
                 .await?;
+            let project = p.id.clone();
+            let scope = channel.to_owned();
+            snapshot["tickets"] = app
+                .db
+                .call(move |c| Ok(json!(tickets::list(c, &project, &scope)?)))
+                .await?;
+            crate::manager_workers::model_warnings(app, &p, &mut snapshot["workers"]).await;
             snapshot["agent"] = json!(p.agent);
             snapshot["generation"] = json!(p.generation);
             snapshot["native_session"] = json!(p.native_session);
@@ -364,13 +437,29 @@ async fn perform(
                 .await
         }
         "send_md" | "send_file" => {
-            let (to, text, anchor, path, intent) = if call.name == "send_md" {
+            let (to, text, anchor, path, intent, purpose, ticket_id) = if call.name == "send_md" {
                 let a: SendText = serde_json::from_value(call.arguments)?;
-                (a.to, a.text, a.reply_to_message_id, None, a.intent)
+                (
+                    a.to,
+                    a.text,
+                    a.reply_to_message_id,
+                    None,
+                    a.intent,
+                    a.purpose.unwrap_or_default(),
+                    a.ticket_id,
+                )
             } else {
                 let a: SendFile = serde_json::from_value(call.arguments)?;
                 let path = crate::feishu::manager_file(&p, Path::new(&a.path))?;
-                (a.to, String::new(), a.reply_to_message_id, Some(path), a.intent)
+                (
+                    a.to,
+                    String::new(),
+                    a.reply_to_message_id,
+                    Some(path),
+                    a.intent,
+                    a.purpose.unwrap_or_default(),
+                    a.ticket_id,
+                )
             };
             crate::feishu::recipient_type(&to)?;
             ensure!(
@@ -379,6 +468,7 @@ async fn perform(
             );
             let context = ctx.clone();
             let request = effect.to_owned();
+            let scope = channel.to_owned();
             let message = app
                 .db
                 .call(move |c| {
@@ -400,9 +490,22 @@ async fn perform(
                     }
                     let binding =
                         crate::bot::get(&tx, &p.id)?.context("Connect this project's bot first")?;
+                    let ticket = ticket_id.as_deref()
+                        .map(|id| tickets::get(&tx, &p.id, &scope, id)).transpose()?;
+                    validate_purpose(purpose, ticket.as_ref())?;
                     let mut attachment =
-                        json!({"to":to,"manager_effect":request,"reply_to_message_id":anchor});
-                    if matches!(intent, Some(ReplyIntent::Progress)) {
+                        json!({"to":to,"manager_effect":request,"reply_to_message_id":anchor,"purpose":purpose});
+                    let mut text = text;
+                    if let Some(ticket) = &ticket {
+                        attachment["ticket_id"] = json!(ticket.id);
+                        if path.is_none() && matches!(purpose, Purpose::Ack | Purpose::Result | Purpose::Attention) {
+                            if matches!(purpose, Purpose::Attention) {
+                                text = ticket.question.clone().unwrap_or_default();
+                            }
+                            attachment["interactive_card"] = crate::ticket_feishu::card(&tx, ticket, purpose, &text)?;
+                        }
+                    }
+                    if matches!(intent, Some(ReplyIntent::Progress)) || matches!(purpose, Purpose::Ack | Purpose::Attention) {
                         attachment["discussion_intent"] = json!("progress");
                     }
                     if let Some(path) = path {
@@ -440,6 +543,139 @@ async fn perform(
         _ => bail!("This management tool is not available"),
     }
 }
+pub(super) fn follow_up_only(c: &Connection, run: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT COUNT(*)>0 AND COUNT(*)=SUM(i.kind='follow_up')
+         FROM manager_run_inputs r JOIN manager_inputs i ON i.id=r.input_id WHERE r.run_id=?",
+        [run],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn delegation_source(
+    c: &Connection,
+    ctx: &Context,
+    channel: &str,
+    requested: Option<&str>,
+    approved: bool,
+) -> Result<work::Event> {
+    let run_origin: Option<String> = c.query_row(
+        "SELECT origin_event_id FROM manager_runs WHERE id=?",
+        [&ctx.run],
+        |r| r.get(0),
+    )?;
+    let origin = requested
+        .or(run_origin.as_deref())
+        .context("No trusted request for delegation")?;
+    ensure!(
+        !approved || run_origin.as_deref() == Some(origin),
+        "Approved proposal must use its own source_event_id"
+    );
+    let trusted: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM manager_inputs WHERE project_id=? AND channel_id=? AND origin_event_id=?
+         AND (kind IN ('user','follow_up') OR (kind='schedule' AND ?)
+              OR (kind='proposal' AND ?)))",
+        params![ctx.project, channel, origin, requested.is_none(), approved], |r| r.get(0),
+    )?;
+    ensure!(
+        trusted,
+        "source_event_id must reference a trusted request in this channel"
+    );
+    if let Some(id) = tickets::direct_delivery(c, &ctx.project, origin)? {
+        bail!(
+            "This message was already delivered directly to ticket {id}; only stop_ticket is allowed for follow-up notices"
+        );
+    }
+    ensure!(
+        !follow_up_only(c, &ctx.run)?,
+        "Only stop_ticket is allowed for follow-up notices"
+    );
+    work::event(c, &ctx.project, origin)
+}
+
+async fn accept_delegation(
+    app: &App,
+    ctx: &Context,
+    args: DelegateArgs,
+    channel: &str,
+    request: &str,
+    origin: work::Event,
+    agent: String,
+) -> Result<Value> {
+    let context = ctx.clone();
+    let channel = channel.to_owned();
+    let request = request.to_owned();
+    app.db.call(move |c| {
+        let tx = c.unchecked_transaction()?;
+        let p = valid(&tx, &context)?;
+        crate::manager_workers::controls(&tx, &p)?;
+        if let Some(id) = tickets::direct_delivery(&tx, &p.id, &origin.id)? {
+            bail!("This message was already delivered directly to ticket {id}; only stop_ticket is allowed for follow-up notices");
+        }
+        if let Some(id) = tx.query_row(
+            "SELECT id FROM work_events WHERE project_id=? AND source='manager_worker' AND source_id=?",
+            params![p.id,request], |r| r.get::<_,String>(0),
+        ).optional()? {
+            let event = work::event(&tx, &p.id, &id)?;
+            return Ok(json!({"event_id":id,"ticket_id":event.payload["ticket_id"],"status":event.status}));
+        }
+        if origin.source == "autonomy" {
+            ensure!(approved_origin(&tx, &p.id, &origin.id)?, "Approved proposal authority changed");
+            if let Some(existing) = tx.query_row(
+                &format!("SELECT e.id FROM work_events e WHERE e.project_id=? AND e.source IN ('management','manager_worker')
+                 AND json_extract(e.payload,'$.origin_event_id')=? AND NOT ({FAILED_BEFORE_SUBMISSION}) ORDER BY e.rowid LIMIT 1"),
+                params![p.id, origin.id], |row| row.get::<_,String>(0),
+            ).optional()? {
+                let event = work::event(&tx, &p.id, &existing)?;
+                return Ok(json!({"event_id":existing,"ticket_id":event.payload["ticket_id"],
+                    "status":event.status,"proposal_id":origin.payload["proposal_id"]}));
+            }
+        }
+        let ticket = if let Some(id) = args.ticket_id.as_deref() {
+            tickets::get(&tx, &p.id, &channel, id)?
+        } else {
+            tickets::create(&tx, &p, &channel, args.title.trim(), &origin.id)?
+        };
+        let id = queue_ticket(&tx, &p, &ticket, &origin, TicketAssignment {
+            request: &request, channel: &channel, agent: &agent, note: args.note.as_deref(), direct: false,
+        })?;
+        tx.commit()?;
+        Ok(json!({"effect_id":request,"event_id":id,"ticket_id":ticket.id,"status":"queued",
+            "worker_agent":agent,"work_queued":true,"assignment_pending":true}))
+    }).await
+}
+
+pub(super) fn validate_purpose(purpose: Purpose, ticket: Option<&tickets::Ticket>) -> Result<()> {
+    match purpose {
+        Purpose::Result if let Some(ticket) = ticket => ensure!(
+            matches!(
+                ticket.stage.as_str(),
+                "ready" | "failed" | "blocked" | "stopped"
+            ),
+            "Ticket {} has no result at stage {}",
+            ticket.id,
+            ticket.stage
+        ),
+        Purpose::Ack if let Some(ticket) = ticket => {
+            ensure!(ticket.state != "stopped", "Ticket {} is stopped", ticket.id)
+        }
+        Purpose::Attention => {
+            let ticket = ticket.context("attention requires ticket_id")?;
+            ensure!(
+                ticket.stage == "waiting_human"
+                    && ticket
+                        .question
+                        .as_deref()
+                        .is_some_and(|q| !q.trim().is_empty()),
+                "Ticket {} has no active worker question",
+                ticket.id
+            );
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub(super) fn detach(c: &Connection, project: &str, channel: &str, id: &str) -> Result<Value> {
     let result: Option<String> = c
         .query_row(
@@ -518,6 +754,7 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         "type": "string",
         "description": "Feishu message ID to reply to in its topic, such as the message_id in the relevant incoming <dauerbot_event> metadata. Omit for a top-level message to the recipient."
     });
+    let purpose = json!({"type":"string","enum":["ack","result","attention","answer","notice"]});
     let schemas = [
         (
             "Read a UTF-8 file up to 8 MiB in chunks of up to 128 KiB; returns content, sha256, total_bytes, and next_offset when truncated. Relative paths start at the project workspace.",
@@ -530,9 +767,14 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
             vec!["path", "content"],
         ),
         (
-            "Delegate coding to a native CLI worker in this project; returns a durable receipt. Optional target_cli selects a worker for this task only; optional source_event_id selects the event_id attribute of a specific incoming user <dauerbot_event> from this channel.",
-            json!({"instructions":{"type":"string"},"target_cli":{"type":"string","enum":["codex","claude","pi","agy","custom"]},"source_event_id":{"type":"string"}}),
-            vec!["instructions"],
+            "Create a ticket or attach a trusted request to an existing ticket. The host passes the user's original request and context to the worker.",
+            json!({"title":{"type":"string","maxLength":120},"note":{"type":"string","maxLength":120},"target_cli":{"type":"string","enum":["codex","claude","pi","agy","custom"]},"source_event_id":{"type":"string"},"ticket_id":{"type":"string"}}),
+            vec!["title"],
+        ),
+        (
+            "Stop a ticket, cancel its queued work and terminate its own active execution.",
+            json!({"ticket_id":{"type":"string"},"reason":{"type":"string"}}),
+            vec!["ticket_id"],
         ),
         (
             "Inspect available CLIs and worker status.",
@@ -546,12 +788,12 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "Send Markdown to a recipient or Feishu topic.",
-            json!({"to":{"type":"string"},"text":{"type":"string"},"reply_to_message_id":reply_to,"intent":{"type":"string","enum":["progress","result"],"description":"Use progress for an interim status while the answer is outstanding. Use result for the answer."}}),
+            json!({"to":{"type":"string"},"text":{"type":"string"},"reply_to_message_id":reply_to,"purpose":purpose,"ticket_id":{"type":"string"}}),
             vec!["to", "text"],
         ),
         (
             "Send a regular file to a recipient or Feishu topic. Relative paths start at the project workspace. Use send_md with the same anchor for accompanying text in a topic.",
-            json!({"to":{"type":"string"},"path":{"type":"string"},"reply_to_message_id":reply_to,"intent":{"type":"string","enum":["progress","result"],"description":"Use progress for an interim status while the answer is outstanding. Use result for the answer."}}),
+            json!({"to":{"type":"string"},"path":{"type":"string"},"reply_to_message_id":reply_to,"purpose":purpose,"ticket_id":{"type":"string"}}),
             vec!["to", "path"],
         ),
         (
@@ -576,4 +818,51 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ),
     ];
     NAMES.into_iter().zip(schemas).map(|(name,(description,properties,required))|ToolDefinition::new(name.try_into().expect("static tool name"),description,json!({"type":"object","properties":properties,"required":required,"additionalProperties":false}))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routing_note_has_independent_unicode_and_word_limits() {
+        let args = |note| DelegateArgs {
+            title: "Route this".into(),
+            note: Some(note),
+            target_cli: None,
+            source_event_id: None,
+            ticket_id: None,
+        };
+        assert!(args("汉".repeat(120)).validate().is_ok());
+        assert!(args("汉".repeat(121)).validate().is_err());
+        assert!(args(vec!["说"; 31].join("\u{3000}")).validate().is_err());
+        assert!(args(vec!["说"; 30].join("\u{3000}")).validate().is_ok());
+    }
+
+    #[test]
+    fn outbound_purpose_requires_a_terminal_result_or_active_question() {
+        let mut ticket = tickets::Ticket {
+            id: "fixture".into(),
+            title: "Ticket".into(),
+            channel: "local:default".into(),
+            origin_event_id: "event".into(),
+            state: "open".into(),
+            stage: "working".into(),
+            work_dir: ".dauerbot/tickets/fixture".into(),
+            worker_generation: None,
+            question: None,
+            last_error: None,
+        };
+        assert!(validate_purpose(Purpose::Result, Some(&ticket)).is_err());
+        ticket.stage = "queued".into();
+        assert!(validate_purpose(Purpose::Result, Some(&ticket)).is_err());
+        assert!(validate_purpose(Purpose::Attention, None).is_err());
+        ticket.stage = "waiting_human".into();
+        assert!(validate_purpose(Purpose::Attention, Some(&ticket)).is_err());
+        ticket.question = Some("Which artifact should I use?".into());
+        assert!(validate_purpose(Purpose::Attention, Some(&ticket)).is_ok());
+        ticket.stage = "ready".into();
+        assert!(validate_purpose(Purpose::Attention, Some(&ticket)).is_err());
+        assert!(validate_purpose(Purpose::Result, Some(&ticket)).is_ok());
+    }
 }

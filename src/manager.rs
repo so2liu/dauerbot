@@ -3,7 +3,9 @@ pub(crate) mod llm;
 mod agent;
 mod event;
 pub(crate) use event::redact_envelope;
+pub(crate) use tools::Purpose;
 mod tools;
+use crate::tickets;
 mod channel;
 mod memory;
 mod session;
@@ -344,18 +346,62 @@ pub fn route_event(c: &Connection, event: &str) -> Result<()> {
     } else {
         json!({"body":payload["content"],"resources":payload["attachment"]["resources"]})
     };
-    input(
-        c,
-        &project,
-        event,
-        Some(event),
-        match source.as_str() {
-            "timer" => "schedule",
-            "autonomy" => "proposal",
-            _ => "user",
-        },
-        &json!({"event_id":event,"source":source,"trusted_source":trusted_source,"user_input":user_input}),
-    )?;
+    let data = json!({"event_id":event,"source":source,"trusted_source":trusted_source,"user_input":user_input});
+    let channel = channel::for_event(c, &project, &source, &payload)?
+        .unwrap_or_else(|| channel::LOCAL.into());
+    let keys = tickets::keys(&native_event, &channel);
+    let subscribed = if source == "feishu" {
+        tickets::subscribed(c, &project, &channel, &keys)?
+    } else {
+        Vec::new()
+    };
+    if subscribed.is_empty() {
+        input(
+            c,
+            &project,
+            event,
+            Some(event),
+            match source.as_str() {
+                "timer" => "schedule",
+                "autonomy" => "proposal",
+                _ => "user",
+            },
+            &data,
+        )?;
+    } else {
+        let parent = db::project_by_key(c, &project)?;
+        let preview: String = payload["content"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(240)
+            .collect();
+        for ticket in subscribed {
+            let agent = tickets::agent(c, &ticket.id)?;
+            let request = format!("follow-up:{}:{event}", ticket.id);
+            queue_ticket(
+                c,
+                &parent,
+                &ticket,
+                &native_event,
+                TicketAssignment {
+                    request: &request,
+                    channel: &channel,
+                    agent: &agent,
+                    note: None,
+                    direct: true,
+                },
+            )?;
+            input(
+                c,
+                &project,
+                &request,
+                Some(event),
+                "follow_up",
+                &json!({"ticket_id":ticket.id,"event_id":event,"thread_key":keys.first(),"preview":preview}),
+            )?;
+        }
+    }
     if source == "timer" {
         c.execute(
             "UPDATE work_events SET payload=json_set(payload,'$.origin_channel_id',
@@ -513,6 +559,194 @@ pub(crate) fn test_delegate(c: &Connection, project: &str, key: &str, origin: Op
     let p = db::project_by_key(c, project)?;
     intent(c, &p, key, "Fixture delegation", origin, false)
 }
+struct TicketAssignment<'a> {
+    request: &'a str,
+    channel: &'a str,
+    agent: &'a str,
+    note: Option<&'a str>,
+    direct: bool,
+}
+
+fn queue_ticket(
+    c: &Connection,
+    p: &Project,
+    ticket: &tickets::Ticket,
+    origin: &work::Event,
+    assignment: TicketAssignment<'_>,
+) -> Result<String> {
+    let instructions = if origin.source == "autonomy" {
+        origin.payload["instructions"]
+            .as_str()
+            .context("Approved proposal instructions are missing")?
+    } else {
+        &ticket.title
+    };
+    let event = intent_for_worker(
+        c,
+        p,
+        assignment.request,
+        instructions,
+        Some(&origin.id),
+        false,
+        Some((assignment.agent, None)),
+    )?;
+    c.execute(
+        "UPDATE work_events SET payload=json_set(payload,'$.ticket_id',?,'$.origin_channel_id',?,
+         '$.routing_note',?,'$.direct_follow_up',json(?)) WHERE id=?",
+        params![
+            ticket.id,
+            assignment.channel,
+            assignment.note,
+            assignment.direct.to_string(),
+            event
+        ],
+    )?;
+    tickets::queued(c, &ticket.id)?;
+    tickets::subscribe(c, &ticket.id, &tickets::keys(origin, assignment.channel))?;
+    Ok(event)
+}
+
+pub(crate) fn handback(
+    c: &Connection,
+    worker: &work::Event,
+    event: &str,
+    reason: &str,
+) -> Result<bool> {
+    if worker.payload["direct_follow_up"] != true || worker.payload["origin_event_id"] != event {
+        return Ok(false);
+    }
+    c.execute(
+        "UPDATE work_events SET payload=json_set(payload,'$.handed_back',1) WHERE id=?",
+        [&worker.id],
+    )?;
+    let origin = work::event(c, &worker.project_id, event)?;
+    input(
+        c,
+        &worker.project_id,
+        &format!("handback:{}", worker.id),
+        Some(event),
+        "user",
+        &json!({"event_id":event,"source":origin.source,"handed_back":true,"handback_reason":reason,
+            "user_input":{"body":origin.payload["content"]}}),
+    )?;
+    Ok(true)
+}
+
+pub(crate) async fn verbatim(app: &App, worker: &Project, event: &work::Event) -> Result<String> {
+    let Some(origin) = event.payload["origin_event_id"].as_str() else {
+        return body(app, worker, event).await;
+    };
+    ensure!(
+        event.payload["expected_agent"] == worker.agent
+            && event.payload["target_generation"] == worker.generation,
+        "Management delegation belongs to another native execution"
+    );
+    let project = worker.id.clone();
+    let id = origin.to_owned();
+    let (original, source) = app
+        .db
+        .call(move |c| {
+            let original = work::event(c, &project, &id)?;
+            if original.source == "autonomy" {
+                ensure!(
+                    approved_origin(c, &project, &id)?,
+                    "Approved proposal authority changed"
+                );
+            }
+            Ok((original, trusted_source(c, &project, &id)?))
+        })
+        .await?;
+    if let Some(id) = original.message_id {
+        let message = app.db.message(&id).await?;
+        let data = json!({
+            "user_input":{"body":message.content,"resources":crate::feishu::message_resources(&message)},
+            "quoted_message":message.attachment["quoted_message"],
+            "preceding_messages":message.attachment["preceding_messages"],
+        });
+        return Ok(event::verbatim_user(origin, data, source));
+    }
+    Ok(event::event_envelope(
+        origin,
+        Some(origin),
+        if original.source == "autonomy" {
+            "proposal"
+        } else {
+            "schedule"
+        },
+        original.payload,
+        source,
+    ))
+}
+
+pub(crate) async fn stop_ticket(
+    app: &App,
+    p: &Project,
+    ticket: &tickets::Ticket,
+    reason: Option<&str>,
+) -> Result<Value> {
+    let id = ticket.id.clone();
+    let project = p.clone();
+    let scope = ticket.channel.clone();
+    let (cancelled_runs, worker) = app
+        .db
+        .call(move |c| {
+            let tx = c.unchecked_transaction()?;
+            let ticket = tickets::get(&tx, &project.id, &scope, &id)?;
+            let (cancelled, generation) = tickets::stop(&tx, &ticket)?;
+            let worker = generation
+                .map(|generation| crate::manager_workers::seat(&tx, &project, &generation))
+                .transpose()?
+                .flatten()
+                .map(|seat| seat.project);
+            tx.commit()?;
+            Ok((cancelled, worker))
+        })
+        .await?;
+    let (terminated, error) = match worker {
+        Some(worker) => match crate::manager_workers::terminate_ticket_worker(app, &worker).await {
+            Ok(terminated) => (terminated, None),
+            Err(error) => (false, Some(crate::worker_task::diagnostic(&error))),
+        },
+        None => (false, None),
+    };
+    let mut result = json!({"ticket_id":ticket.id,"state":"stopped","cancelled_runs":cancelled_runs,
+        "terminated_execution":terminated});
+    if let Some(error) = error {
+        result["status"] = json!("uncertain");
+        result["termination_error"] = json!(error);
+    }
+    let receipt = result.clone();
+    let id = ticket.id.clone();
+    let origin = ticket.origin_event_id.clone();
+    let project = p.id.clone();
+    let reason = reason.map(|reason| {
+        crate::manager_context::clean(reason)
+            .0
+            .chars()
+            .take(240)
+            .collect::<String>()
+    });
+    app.db
+        .call(move |c| {
+            observation(
+                c,
+                &project,
+                "ticket_stop",
+                &id,
+                if receipt["status"] == "uncertain" {
+                    "uncertain"
+                } else {
+                    "stopped"
+                },
+                Some(&origin),
+                &json!({"kind":"ticket_stop","ticket_id":id,"receipt":receipt,"reason":reason}),
+            )
+        })
+        .await?;
+    app.notify.notify_one();
+    Ok(result)
+}
+
 fn approved_origin(c: &Connection, project: &str, origin: &str) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(
@@ -822,6 +1056,28 @@ pub fn validate_outbox(c: &Connection, project: &str, attachment: &Value) -> Res
             "Management notice is held by user takeover"
         );
     }
+    if let Some(ticket) = attachment["ticket_id"].as_str() {
+        let channel: String = c.query_row(
+            "SELECT channel_id FROM tickets WHERE project_id=? AND id=?",
+            params![project, ticket],
+            |r| r.get(0),
+        )?;
+        let ticket = tickets::get(c, project, &channel, ticket)?;
+        let purpose = serde_json::from_value(attachment["purpose"].clone())?;
+        tools::validate_purpose(purpose, Some(&ticket))?;
+        if attachment["interactive_card"].is_object()
+            && matches!(purpose, tools::Purpose::Attention)
+        {
+            ensure!(
+                attachment["interactive_card"]["body"]["elements"][0]["content"].as_str()
+                    == ticket
+                        .question
+                        .as_deref()
+                        .map(crate::ticket_feishu::card_text),
+                "The ticket's question changed before delivery"
+            );
+        }
+    }
     let Some(effect) = attachment["manager_effect"].as_str() else {
         return Ok(());
     };
@@ -955,10 +1211,10 @@ fn observe(c: &Connection, project: &str) -> Result<()> {
             &json!({"kind":"worker_message","worker_generation":a["task_worker_generation"],"status":status,"already_delivered_to_user":status=="sent","content":content.chars().take(16000).collect::<String>(),"to":a["to"],"reply_to_message_id":anchor,"sent_message_id":a["sent_message_id"],"sent_chat_id":a["sent_chat_id"]}),
         )?;
     }
-    let intents=c.prepare(&format!("SELECT e.id,e.error,json_extract(e.payload,'$.origin_event_id')
+    let intents=c.prepare(&format!("SELECT e.id,e.error,json_extract(e.payload,'$.origin_event_id'),json_extract(e.payload,'$.ticket_id')
         FROM work_events e WHERE e.project_id=? AND e.source IN ('management','manager_worker') AND ({FAILED_BEFORE_SUBMISSION})
-        ORDER BY e.rowid DESC LIMIT 32"))?.query_map([project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, error, origin) in intents {
+        ORDER BY e.rowid DESC LIMIT 32"))?.query_map([project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, error, origin, ticket) in intents {
         observation(
             c,
             project,
@@ -966,11 +1222,11 @@ fn observe(c: &Connection, project: &str) -> Result<()> {
             &id,
             "failed",
             origin.as_deref(),
-            &json!({"kind":"worker_intent","event_id":id,"status":"definitely_not_submitted","error":error}),
+            &json!({"kind":"worker_intent","event_id":id,"ticket_id":ticket,"status":"definitely_not_submitted","error":error}),
         )?;
     }
-    let runs=c.prepare("SELECT r.id,r.status,r.error,json_extract(e.payload,'$.origin_event_id'),r.event_id,r.generation,json_extract(e.payload,'$.worker_result') FROM work_runs r JOIN work_events e ON e.id=r.event_id WHERE r.project_id=? AND e.source IN ('management','manager_worker') AND r.status IN ('settled','completed','uncertain','failed','interrupted') ORDER BY r.rowid DESC LIMIT 32")?.query_map([project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    for (id, status, error, origin, event, generation, result) in runs {
+    let runs=c.prepare("SELECT r.id,r.status,r.error,json_extract(e.payload,'$.origin_event_id'),r.event_id,r.generation,json_extract(e.payload,'$.worker_result'),r.ticket_id FROM work_runs r JOIN work_events e ON e.id=r.event_id WHERE r.project_id=? AND e.source IN ('management','manager_worker') AND r.status IN ('settled','completed','uncertain','failed','interrupted') ORDER BY r.rowid DESC LIMIT 32")?.query_map([project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (id, status, error, origin, event, generation, result, ticket) in runs {
         let result: Value = result.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(|result| result["run_id"] == id).unwrap_or(Value::Null);
         let stamp = result["status"].as_str().map_or_else(|| status.clone(),
@@ -982,7 +1238,7 @@ fn observe(c: &Connection, project: &str) -> Result<()> {
             &id,
             &stamp,
             origin.as_deref(),
-            &json!({"kind":"worker_run","run_id":id,"event_id":event,"worker_generation":generation,"delivery_status":status,"error":error,"worker_report":result,"semantic_task_success":"unconfirmed"}),
+            &json!({"kind":"worker_run","run_id":id,"event_id":event,"ticket_id":ticket,"worker_generation":generation,"delivery_status":status,"error":error,"worker_report":result,"semantic_task_success":"unconfirmed"}),
         )?;
     }
     Ok(())
@@ -1374,7 +1630,7 @@ fn failure(c: &Connection, ctx: &Context, error: &Failure) -> Result<()> {
         tx.commit()?;
         return Ok(());
     };
-    let origins=tx.prepare("SELECT DISTINCT i.origin_event_id FROM manager_inputs i JOIN manager_run_inputs b ON b.input_id=i.id WHERE b.run_id=? AND i.origin_event_id IS NOT NULL ORDER BY i.created_at,i.rowid")?.query_map([&ctx.run],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let origins=tx.prepare("SELECT DISTINCT i.origin_event_id FROM manager_inputs i JOIN manager_run_inputs b ON b.input_id=i.id WHERE b.run_id=? AND i.origin_event_id IS NOT NULL AND i.kind!='follow_up' ORDER BY i.created_at,i.rowid")?.query_map([&ctx.run],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for origin in origins {
         let e = work::event(&tx, &ctx.project, &origin)?;
         let inbound = e.message_id.as_ref().map(|id| {
@@ -1428,6 +1684,7 @@ fn failure(c: &Connection, ctx: &Context, error: &Failure) -> Result<()> {
 pub fn stop(c: &Connection, project: &str) -> Result<()> {
     crate::cli_control::classify(c)?;
     work::sync_inbound(c)?;
+    tickets::stop_project(c, project)?;
     // Do not resurrect a queued acknowledgement after Stop followed by resume.
     // Sending/uncertain effects may already have happened and remain untouched.
     c.execute(
@@ -1558,6 +1815,115 @@ mod tests {
             .unwrap();
         (app, p)
     }
+    #[tokio::test]
+    async fn ticket_fanout_preserves_requests_and_handback_unlocks_only_the_matching_event()
+    -> Result<()> {
+        let (_dir, app, mut p) = fixture().await;
+        let chat = "oc_ticket";
+        let channel = "feishu:cli_fixture:oc_ticket";
+        let message = |body: &str, id: &str, thread: &str, root: &str| {
+            app.db.ingest_bot(&p.id, "cli_fixture", chat, id, body, &json!({
+                "source":{"chat_id":chat,"chat_type":"p2p","thread_id":thread,"root_id":root},
+                "resources":[{"kind":"file","file_name":"request.txt","local_path":"/tmp/fixture-file"}],
+                "quoted_message":{"status":"ok","body":"Quoted & original","message_id":"om_quote"},
+                "preceding_messages":{"status":"ok","items":[{"body":"Earlier context","message_id":"om_earlier"}]},
+            })).map(Option::unwrap)
+        };
+        let original = message("请按原样 <保留> &  这段\n\"text\"", "om_request", "", "")?;
+        let (ticket, second, assigned) = app.db.sync(|c| {
+            work::sync_inbound(c)?;
+            let origin = work::event(c, &p.id, &original)?;
+            let create = |request, title, note| -> Result<_> {
+                let ticket = tickets::create(c, &p, channel, title, &original)?;
+                let event = queue_ticket(
+                    c,
+                    &p,
+                    &ticket,
+                    &origin,
+                    TicketAssignment {
+                        request,
+                        channel,
+                        agent: "codex",
+                        note,
+                        direct: false,
+                    },
+                )?;
+                Ok((ticket, event))
+            };
+            let (first, assignment) = create("first-effect", "Router title", Some("Router note"))?;
+            let (second, _) = create("second-effect", "Second ticket", None)?;
+            tickets::report(c, &first.id, "ready", None, None)?;
+            Ok((first, second, work::event(c, &p.id, &assignment)?))
+        })?;
+        let follow = message(
+            "Follow up <verbatim>   now",
+            "om_follow",
+            "omt_ticket",
+            "om_request",
+        )?;
+        let later = message("A thread-only reply", "om_later", "omt_ticket", "")?;
+        let first_follow = app.db.sync(|c| {
+            work::sync_inbound(c)?;
+            let (state, stage): (String,String) = c.query_row("SELECT state,stage FROM tickets WHERE id=?",
+                [&ticket.id], |r| Ok((r.get(0)?,r.get(1)?)))?;
+            assert_eq!((state.as_str(),stage.as_str()), ("open","queued"));
+            for origin in [&follow, &later] {
+                let count: i64 = c.query_row("SELECT count(*) FROM manager_inputs WHERE origin_event_id=? AND kind='follow_up'",
+                    [origin], |r| r.get(0))?;
+                assert_eq!(count, 2);
+            }
+            c.execute("INSERT INTO manager_runs(id,project_id,revision,input_revision,origin_event_id,checkpoint,status,owner,created_at)
+                VALUES('notice-turn',?,0,0,?,'{}','working','fixture',0)", params![p.id,follow])?;
+            let context = Context { project:p.id.clone(), run:"notice-turn".into(), revision:0, input_revision:0 };
+            let rejected = tools::delegation_source(c, &context, channel, None, false).unwrap_err();
+            assert!(rejected.to_string().contains(&ticket.id) && rejected.to_string().contains("only stop_ticket"));
+            let id: String = c.query_row("SELECT id FROM work_events WHERE source_id=?",
+                [format!("follow-up:{}:{follow}", ticket.id)], |r| r.get(0))?;
+            let event = work::event(c, &p.id, &id)?;
+            assert!(!handback(c, &event, &later, "Wrong event")?);
+            assert!(handback(c, &event, &follow, "This is a separate task.")?);
+            assert_eq!(tickets::direct_delivery(c, &p.id, &follow)?.as_deref(), Some(second.id.as_str()));
+            let other: String = c.query_row("SELECT id FROM work_events WHERE source_id=?",
+                [format!("follow-up:{}:{follow}", second.id)], |r| r.get(0))?;
+            assert!(handback(c, &work::event(c, &p.id, &other)?, &follow, "Separate work.")?);
+            assert!(tickets::direct_delivery(c, &p.id, &follow)?.is_none());
+            assert_eq!(tools::delegation_source(c, &context, channel, Some(&follow), false)?.id, follow);
+            assert!(tickets::direct_delivery(c, &p.id, &later)?.is_some());
+            let handed_back: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM manager_inputs WHERE kind='user' AND origin_event_id=? AND json_extract(payload,'$.handed_back')=1)",
+                [&follow], |r| r.get(0),
+            )?;
+            assert!(handed_back);
+            Ok(event)
+        })?;
+        assert_ne!(ticket.work_dir, second.work_dir);
+        assert!(Path::new(&p.path).join(&ticket.work_dir).is_dir());
+        assert!(Path::new(&p.path).join(&second.work_dir).is_dir());
+
+        let mut assigned = assigned;
+        p.generation = "ticket-generation".into();
+        assigned.payload["target_generation"] = json!(p.generation);
+        let task = crate::worker_task::fixture_assignment(&app, &p, &assigned).await?;
+        let text = fs::read_to_string(task)?;
+        assert!(text.contains("## Routing Note (non-authoritative)\nRouter note"));
+        assert!(text.contains("请按原样 &lt;保留&gt; &amp;  这段\n&quot;text&quot;"));
+        assert!(
+            text.contains("request.txt")
+                && text.contains("Quoted &amp; original")
+                && text.contains("Earlier context")
+        );
+        p.generation = "follow-up-generation".into();
+        let mut direct = first_follow;
+        direct.payload["target_generation"] = json!(p.generation);
+        let file = crate::worker_task::fixture_assignment(&app, &p, &direct).await?;
+        assert_eq!(
+            file.file_name().unwrap(),
+            format!("FOLLOWUP-{follow}.md").as_str()
+        );
+        assert!(fs::read_to_string(file)?.contains("Follow up &lt;verbatim&gt;   now"));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn group_context_reaches_manager_and_worker_without_crossing_source_scope() -> Result<()> {
         use axum::{Json, Router, routing::{get, post}};

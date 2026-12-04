@@ -105,11 +105,17 @@ pub(crate) fn classify(
             Decision::Ignore
         });
     }
-    Ok(if owns_topic(c, project, chat, source)? {
-        Decision::Accept
-    } else {
-        Decision::Ignore
-    })
+    let keys = crate::tickets::feishu_keys(source, "");
+    let channel = format!("feishu:{app}:{chat}");
+    Ok(
+        if owns_topic(c, project, chat, source)?
+            || !crate::tickets::subscribed(c, project, &channel, &keys)?.is_empty()
+        {
+            Decision::Accept
+        } else {
+            Decision::Ignore
+        },
+    )
 }
 
 fn owns_topic(c: &Connection, project: &str, chat: &str, source: &Value) -> Result<bool> {

@@ -25,7 +25,6 @@ pub mod manager_context;
 mod manager_telemetry;
 mod manager_terminal;
 mod manager_workers;
-mod worker_task;
 pub mod mcp;
 pub mod model_control;
 pub mod models;
@@ -36,9 +35,12 @@ pub mod project_documents;
 pub mod project_instructions;
 mod repair_lane;
 pub mod service;
+mod ticket_feishu;
+mod tickets;
 pub mod update;
 mod video_preview;
 pub mod work;
+mod worker_task;
 pub mod workspace;
 
 use anyhow::{Context, Result, bail};
@@ -674,8 +676,19 @@ impl App {
                 let anchor = m.attachment["reply_to_message_id"]
                     .as_str()
                     .map(str::to_owned);
+                let attachment = m.attachment.clone();
+                let project = p.id.clone();
                 self.db.call(move|c|{
                     let tx = c.unchecked_transaction()?;
+                    if let (Some(ticket), Some(bot)) = (attachment["ticket_id"].as_str(), attachment["bot_app_id"].as_str()) {
+                        let channel = format!("feishu:{bot}:{}", receipt.chat_id);
+                        if let Ok(ticket) = tickets::get(&tx, &project, &channel, ticket)
+                            && ticket.state != "stopped" && !receipt.chat_id.is_empty()
+                        {
+                            let source = json!({"chat_id":receipt.chat_id,"root_id":receipt.root_id,"thread_id":receipt.thread_id});
+                            tickets::subscribe(&tx, &ticket.id, &tickets::feishu_keys(&source, &receipt.message_id))?;
+                        }
+                    }
                     tx.execute("UPDATE messages SET status='sent',error='',attachment=json_set(attachment,
                       '$.sent_message_id',?,'$.sent_chat_id',?,'$.sent_thread_id',?,'$.sent_root_id',?,'$.resolved_reply_to_message_id',?),updated_at=? WHERE id=?",
                       rusqlite::params![receipt.message_id,receipt.chat_id,receipt.thread_id,receipt.root_id,anchor,db::now(),id])?;

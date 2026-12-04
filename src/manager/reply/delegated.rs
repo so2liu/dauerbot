@@ -14,6 +14,7 @@ struct Candidate {
     failed: bool,
     cancelled: bool,
     finished: bool,
+    ticket: bool,
 }
 
 impl Candidate {
@@ -63,7 +64,8 @@ pub(super) fn reconcile(c: &Connection, now: i64) -> Result<()> {
                 COALESCE(MAX(e.status='uncertain'),0),
                 COALESCE(MAX(e.status='failed'),0),
                 COALESCE(MAX(e.status IN ('cancelled','dismissed')),0),
-                COALESCE(MAX(e.status IN ('completed','delivered')),0)
+                COALESCE(MAX(e.status IN ('completed','delivered')),0),
+                COALESCE(MAX(json_extract(e.payload,'$.ticket_id') IS NOT NULL),0)
              FROM manager_input_outcomes o JOIN manager_inputs i ON i.id=o.input_id
              JOIN manager_runs r ON r.id=o.run_id AND r.project_id=i.project_id
              JOIN manager_config m ON m.project_id=i.project_id AND m.revision=r.revision
@@ -98,6 +100,7 @@ pub(super) fn reconcile(c: &Connection, now: i64) -> Result<()> {
                 failed: row.get(5)?,
                 cancelled: row.get(6)?,
                 finished: row.get(7)?,
+                ticket: row.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -110,7 +113,9 @@ pub(super) fn reconcile(c: &Connection, now: i64) -> Result<()> {
         };
         let (state, outbox) = match has_reply(c, &candidate.project, &candidate.input, &route)? {
             Some(existing) => ("replied", Some(existing)),
-            None if uncertain_send(c, &candidate.project, &candidate.input, &route)? => {
+            None if candidate.ticket
+                || uncertain_send(c, &candidate.project, &candidate.input, &route)? =>
+            {
                 ("unreplied", None)
             }
             None => (

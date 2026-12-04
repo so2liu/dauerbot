@@ -935,6 +935,9 @@ impl CardActionTriggerHandler for Inbound {
         if let Some(response) = crate::autonomy_feishu::callback(&self.app, &self.binding, &event) {
             return Ok(Some(response));
         }
+        if let Some(response) = crate::ticket_feishu::callback(&self.app, &self.binding, &event) {
+            return Ok(Some(response));
+        }
         Ok(Some(crate::model_control::ingest_callback(
             &self.app,
             &self.binding,

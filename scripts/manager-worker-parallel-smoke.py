@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -28,14 +29,18 @@ for line in sys.stdin:
     if not match:
         continue
     task, result = map(lambda value: Path(json.loads(value)), match.groups())
-    tag = re.search(r"parallel-task-[ab]", task.read_text()).group()
+    assignment = task.read_text()
+    assert "Start both fixture tasks." in assignment or "Start the stoppable fixture." in assignment
+    ticket_dir = Path(re.search(r"^Ticket directory: (.+)$", assignment, re.M).group(1))
+    assert ticket_dir.is_dir()
+    tag = re.search(r"parallel-task-(?:a|b|stop)", assignment).group()
     receipt = Path.cwd() / (tag + ".start")
     fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.close(fd)
     temporary_receipt = receipt.with_suffix(".pending")
     with temporary_receipt.open("w") as handle:
         json.dump({"start_ns": time.monotonic_ns(), "pid": os.getpid(),
-                   "generation": result.parent.parent.name, "run": result.parent.name}, handle)
+                   "generation": result.parent.parent.name, "run": result.parent.name, "ticket_dir": str(ticket_dir)}, handle)
     temporary_receipt.replace(receipt)
     release = Path.cwd() / (tag + ".release")
     deadline = time.monotonic() + 40
@@ -84,7 +89,7 @@ def run(binary, quota):
         smoke.fixture.wait_for(lambda: smoke.fixture.FIXTURE.connections, "no fixture SDK connection")
         tags = ["parallel-task-a", "parallel-task-b"]
         smoke.MODEL.script(*[
-            {"tool": "delegate", "id": tag, "arguments": {"target_cli": "custom", "instructions": tag}}
+            {"tool": "delegate", "id": tag, "arguments": {"target_cli": "custom", "title": tag, "note": tag}}
             for tag in tags
         ])
         smoke.fixture.FIXTURE.emit(smoke.fixture.message("om_parallel_fixture", "Start both fixture tasks."))
@@ -123,6 +128,7 @@ def run(binary, quota):
                   flush=True)
             (h.workspace / (tags[0] + ".release")).touch()
         second = smoke.fixture.wait_for(lambda: receipt(tags[1]), "second real worker did not start", timeout=35)
+        assert first["ticket_dir"] != second["ticket_dir"]
         if quota is None:
             assert first["generation"] != second["generation"] and first["pid"] != second["pid"]
             assert all(not (h.workspace / (tag + ".end")).exists() for tag in tags)
@@ -147,6 +153,46 @@ def run(binary, quota):
         assert (overlap > 0) if quota is None else (overlap <= 0)
         print(json.dumps({"quota": quota, "overlap_ns": overlap, "workers": windows,
                           "results": rows}, indent=2), flush=True)
+        if quota is None:
+            stop_tag = "parallel-task-stop"
+            smoke.MODEL.script({"tool": "delegate", "arguments": {"title": stop_tag, "note": stop_tag, "target_cli": "custom"}},
+                               {"text": "Done."}, trigger="Start the stoppable fixture.")
+            smoke.fixture.FIXTURE.emit(smoke.fixture.message("om_stop_fixture", "Start the stoppable fixture."))
+            stopped_worker = smoke.fixture.wait_for(lambda: receipt(stop_tag), "stoppable ticket worker did not start")
+            with sqlite3.connect(h.run / "bridge.sqlite3") as db:
+                ticket = db.execute("SELECT id FROM tickets WHERE title=?", (stop_tag,)).fetchone()[0]
+            smoke.MODEL.script(
+                {"tool": "delegate", "arguments": {"title": "The duplicate must be refused"}},
+                {"tool": "stop_ticket", "arguments": {"ticket_id": ticket}},
+                {"text": "Done."}, trigger="Stop this specific ticket now.",
+            )
+            follow = smoke.fixture.message("om_stop_follow", "Stop this specific ticket now.", addressed=False)
+            follow["event"]["message"].update(thread_id="omt_stop_fixture", root_id="om_stop_fixture")
+            smoke.fixture.FIXTURE.emit(follow)
+
+            def stopped():
+                with sqlite3.connect(h.run / "bridge.sqlite3") as db:
+                    return db.execute(
+                        """SELECT json_extract(result,'$.terminated_execution') FROM manager_effects
+                           WHERE name='stop_ticket' AND status='complete'"""
+                    ).fetchone()
+
+            assert smoke.fixture.wait_for(stopped, "ticket stop did not finish", timeout=25) == (1,)
+            with sqlite3.connect(h.run / "bridge.sqlite3") as db:
+                assert db.execute("SELECT state,stage FROM tickets WHERE id=?", (ticket,)).fetchone() == ("stopped", "stopped")
+                assert db.execute(
+                    "SELECT status FROM work_events WHERE json_extract(payload,'$.ticket_id')=? ORDER BY rowid",
+                    (ticket,),
+                ).fetchall() == [("cancelled",), ("cancelled",)]
+                rejection = db.execute(
+                    "SELECT result FROM manager_effects WHERE name='delegate' ORDER BY rowid DESC LIMIT 1",
+                ).fetchone()[0]
+                assert "already delivered directly to ticket" in rejection
+            other = next(seat for seat in (first, second) if seat["generation"] != stopped_worker["generation"])
+            os.kill(other["pid"], 0)
+            assert not (h.workspace / (stop_tag + ".end")).exists()
+            print(json.dumps({"ticket":ticket,"hard_stop":True,"other_worker_alive":True}), flush=True)
+
     except Exception:
         print(f"Fixture retained at {h.run}", file=sys.stderr)
         raise

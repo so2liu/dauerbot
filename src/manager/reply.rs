@@ -229,7 +229,8 @@ fn uncertain_send(c: &Connection, project: &str, input: &str, route: &Route) -> 
           AND (f.status IN ('submitting','uncertain')
                OR json_extract(f.result,'$.status') IN ('sending','uncertain')
                OR (json_extract(f.result,'$.status')='sent'
-                   AND COALESCE(json_extract(f.arguments,'$.intent'),'result')!='progress'))
+                   AND COALESCE(json_extract(f.arguments,'$.intent'),'result')!='progress'
+                   AND COALESCE(json_extract(f.arguments,'$.purpose'),'notice') NOT IN ('ack','attention')))
           AND json_extract(f.arguments,'$.to') IN (?3,?7)
           AND (json_extract(f.arguments,'$.reply_to_message_id') IS NULL
             OR json_extract(f.arguments,'$.reply_to_message_id') IN (SELECT anchor FROM topic)))"
@@ -254,7 +255,8 @@ fn outstanding(c: &Connection, project: &str, origin: &str) -> Result<bool> {
         "SELECT EXISTS(SELECT 1 FROM work_events e JOIN manager_effects f ON f.id=e.source_id
          WHERE e.project_id=? AND e.source IN ('management','manager_worker') AND json_valid(e.payload)
            AND f.name IN ('delegate','steer_worker') AND json_extract(e.payload,'$.origin_event_id')=?
-           AND e.status IN ('queued','worker_waiting','submitting','submitted','acknowledged'))",
+           AND (json_extract(e.payload,'$.ticket_id') IS NOT NULL
+                OR e.status IN ('queued','worker_waiting','submitting','submitted','acknowledged')))",
         params![project,origin], |row| row.get(0),
     )?)
 }
