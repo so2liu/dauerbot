@@ -220,10 +220,11 @@ pub(crate) fn direct_delivery(
     origin: &str,
 ) -> Result<Option<String>> {
     Ok(c.query_row(
-        "SELECT json_extract(payload,'$.ticket_id') FROM work_events WHERE project_id=?
-         AND source='manager_worker' AND json_extract(payload,'$.origin_event_id')=?
-         AND json_extract(payload,'$.direct_follow_up')=1 AND json_extract(payload,'$.handed_back') IS NULL
-         ORDER BY rowid LIMIT 1",
+        "SELECT t.id FROM work_events e
+         JOIN tickets t ON t.id=json_extract(e.payload,'$.ticket_id') AND t.project_id=e.project_id
+         WHERE e.project_id=? AND e.source='manager_worker' AND json_extract(e.payload,'$.origin_event_id')=?
+         AND json_extract(e.payload,'$.direct_follow_up')=1 AND json_extract(e.payload,'$.handed_back') IS NULL
+         AND t.state!='stopped' ORDER BY e.rowid LIMIT 1",
         params![project, origin], |r| r.get(0),
     ).optional()?)
 }

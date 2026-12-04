@@ -175,11 +175,8 @@ async fn perform(
         .db
         .call(move |c| {
             valid(c, &context)?;
-            if !matches!(tool_name.as_str(), "delegate" | "stop_ticket") {
-                ensure!(
-                    !follow_up_only(c, &context.run)?,
-                    "Only stop_ticket is allowed for follow-up notices"
-                );
+            if tool_name != "delegate" {
+                check_follow_up_tool(c, &context.run, &tool_name)?;
             }
             proposal_run(c, &context.run)
         })
@@ -552,6 +549,26 @@ pub(super) fn follow_up_only(c: &Connection, run: &str) -> Result<bool> {
     )?)
 }
 
+fn check_follow_up_tool(c: &Connection, run: &str, tool: &str) -> Result<()> {
+    if matches!(tool, "worker_status" | "stop_ticket") || !follow_up_only(c, run)? {
+        return Ok(());
+    }
+    if matches!(tool, "delegate" | "send_md") {
+        let stopped: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM manager_effects WHERE run_id=? AND name='stop_ticket'
+             AND status='complete' AND json_extract(result,'$.state')='stopped')",
+            [run],
+            |r| r.get(0),
+        )?;
+        if stopped {
+            return Ok(());
+        }
+    }
+    bail!(
+        "This tool is unavailable for follow-up notices. Use stop_ticket to stop the old ticket first."
+    )
+}
+
 pub(super) fn delegation_source(
     c: &Connection,
     ctx: &Context,
@@ -586,10 +603,7 @@ pub(super) fn delegation_source(
             "This message was already delivered directly to ticket {id}; only stop_ticket is allowed for follow-up notices"
         );
     }
-    ensure!(
-        !follow_up_only(c, &ctx.run)?,
-        "Only stop_ticket is allowed for follow-up notices"
-    );
+    check_follow_up_tool(c, &ctx.run, "delegate")?;
     work::event(c, &ctx.project, origin)
 }
 
@@ -823,6 +837,156 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_follow_up_can_confirm_a_successful_stop_and_delegate_the_new_direction() -> Result<()>
+    {
+        use axum::{Json, Router, routing::post};
+
+        let (_dir, app, project) = super::super::tests::fixture().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        app.config.write().await.feishu_base = format!("http://{}", listener.local_addr()?);
+        let feishu = Router::new()
+            .route(
+                "/open-apis/auth/v3/tenant_access_token/internal",
+                post(|| async {
+                    Json(json!({"code":0,"tenant_access_token":"fixture-token","expire":3600}))
+                }),
+            )
+            .route(
+                "/open-apis/im/v1/messages/om_follow/reply",
+                post(|| async {
+                    Json(
+                        json!({"code":0,"data":{"message_id":"om_stopped","chat_id":"oc_ticket",
+                    "root_id":"om_request","thread_id":"omt_ticket"}}),
+                    )
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, feishu).await.unwrap() });
+
+        let channel = "feishu:cli_fixture:oc_ticket";
+        let inbound = |id, body, root| {
+            app.db.ingest_bot(&project.id, "cli_fixture", "oc_ticket", id, body, &json!({
+                "source":{"chat_id":"oc_ticket","chat_type":"p2p","root_id":root,"message_type":"text"},
+            })).map(Option::unwrap)
+        };
+        let origin = inbound("om_request", "Do the original task.", "")?;
+        let ticket = app.db.sync(|c| {
+            c.execute(
+                "UPDATE projects SET agent='custom',extra_args='[\"/bin/echo\"]' WHERE id=?",
+                [&project.id],
+            )?;
+            work::sync_inbound(c)?;
+            let ticket = tickets::create(c, &project, channel, "Original task", &origin)?;
+            queue_ticket(
+                c,
+                &project,
+                &ticket,
+                &work::event(c, &project.id, &origin)?,
+                TicketAssignment {
+                    request: "initial-ticket",
+                    channel,
+                    agent: "custom",
+                    note: None,
+                    direct: false,
+                },
+            )?;
+            Ok(ticket)
+        })?;
+        let follow = inbound(
+            "om_follow",
+            "Stop the old ticket and start the new task.",
+            "om_request",
+        )?;
+        let context = app.db.sync(|c| {
+            work::sync_inbound(c)?;
+            c.execute("INSERT INTO manager_runs(id,project_id,revision,input_revision,origin_event_id,checkpoint,status,owner,created_at)
+                SELECT 'follow-turn',project_id,revision,input_revision,?,?,'working',?,0 FROM manager_config WHERE project_id=?",
+                params![follow,json!({"channel_id":channel}).to_string(),owner(),project.id])?;
+            c.execute("INSERT INTO manager_run_inputs(run_id,input_id)
+                SELECT 'follow-turn',id FROM manager_inputs WHERE origin_event_id=? AND kind='follow_up'", [&follow])?;
+            let ctx = c.query_row("SELECT revision,input_revision FROM manager_runs WHERE id='follow-turn'", [], |r| {
+                Ok(Context { project:project.id.clone(), run:"follow-turn".into(), revision:r.get(0)?, input_revision:r.get(1)? })
+            })?;
+            assert!(follow_up_only(c, &ctx.run)?);
+            assert!(check_follow_up_tool(c, &ctx.run, "worker_status").is_ok());
+            Ok(ctx)
+        })?;
+        let invoke = |name: &str, arguments: Value| {
+            let name = name.to_owned();
+            let app = app.clone();
+            let ctx = context.clone();
+            async move {
+                let id = db::id();
+                app.db.sync(|c| {
+                    c.execute(
+                        "INSERT INTO manager_effects(id,run_id,occurrence,name,arguments,status)
+                        VALUES(?,?,?,?,?,'submitting')",
+                        params![id, ctx.run, id, name, arguments.to_string()],
+                    )?;
+                    Ok(())
+                })?;
+                execute(
+                    &app,
+                    &ctx,
+                    ToolCall {
+                        occurrence: id.clone(),
+                        name,
+                        arguments,
+                    },
+                    &id,
+                    channel,
+                )
+                .await
+            }
+        };
+        let send = json!({"to":"oc_ticket","reply_to_message_id":"om_follow","text":"Stopped.",
+            "purpose":"result","ticket_id":ticket.id});
+        let delegate = json!({"title":"New task","target_cli":"custom"});
+        assert!(
+            invoke("delegate", delegate.clone()).await?["error"]
+                .as_str()
+                .unwrap()
+                .contains(&ticket.id)
+        );
+        assert!(
+            invoke("send_md", send.clone()).await?["error"]
+                .as_str()
+                .unwrap()
+                .contains("follow-up")
+        );
+        assert!(invoke("stop_ticket", json!({"ticket_id":"unknown"})).await?["error"].is_string());
+        assert!(
+            invoke("send_md", send.clone()).await?["error"]
+                .as_str()
+                .unwrap()
+                .contains("follow-up")
+        );
+
+        let stop = invoke("stop_ticket", json!({"ticket_id":ticket.id})).await?;
+        assert_eq!(stop["state"], "stopped");
+        let sent = invoke("send_md", send).await?;
+        assert_eq!(sent["status"], "sent", "{sent}");
+        let message = app.db.message(sent["outbox_id"].as_str().unwrap()).await?;
+        assert_eq!(
+            message.attachment["interactive_card"]["header"]["template"],
+            "grey"
+        );
+        let queued = invoke("delegate", delegate).await?;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        let new = queued["ticket_id"].as_str().unwrap();
+        assert_ne!(new, ticket.id);
+        app.db.sync(|c| {
+            assert_eq!(
+                tickets::get(c, &project.id, channel, new)?.origin_event_id,
+                follow
+            );
+            assert!(check_follow_up_tool(c, &context.run, "send_file").is_err());
+            Ok(())
+        })?;
+        server.abort();
+        Ok(())
+    }
 
     #[test]
     fn routing_note_has_independent_unicode_and_word_limits() {
