@@ -167,10 +167,13 @@ fn append_inputs(
                     .map(|source| trusted_source(c, project, source))
                     .transpose()?
                     .unwrap_or(Value::Null);
+                attach_quote(c, project, origin.as_deref(), &mut data, &mut 24000)?;
                 let images = if kind == "follow_up" {
+                    let id = origin.as_deref().context("Follow-up notice is missing its original event")?;
+                    let event = work::event(c, project, id)?;
+                    data["user_input"] = json!({"body":event.payload["content"]});
                     Vec::new()
                 } else {
-                    attach_quote(c, project, origin.as_deref(), &mut data, &mut 24000)?;
                     prepare_images(c, project, origin.as_deref(), &mut data)?
                 };
                 (source, images)

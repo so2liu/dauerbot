@@ -109,7 +109,10 @@ fn render(
     element(&mut output, "handback_reason", &data["handback_reason"], 1);
     let input = &data["user_input"];
     match kind {
-        "user" => {
+        "user" | "follow_up" => {
+            if kind == "follow_up" {
+                element(&mut output, "thread_key", &data["thread_key"], 1);
+            }
             let resources = input["resources"]
                 .as_array()
                 .map(Vec::as_slice)
@@ -157,10 +160,6 @@ fn render(
                 attribute(&mut output, "reason", preceding["reason"].as_str());
                 output.push_str("/>\n");
             }
-        }
-        "follow_up" => {
-            element(&mut output, "thread_key", &data["thread_key"], 1);
-            element(&mut output, "preview", &data["preview"], 1);
         }
         "timer" | "proposal" => {
             let instructions = input.get("body").unwrap_or(&data["instructions"]);

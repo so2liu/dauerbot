@@ -166,7 +166,9 @@ def run(binary, quota):
                 {"tool": "stop_ticket", "arguments": {"ticket_id": ticket}},
                 {"text": "Done."}, trigger="Stop this specific ticket now.",
             )
-            follow = smoke.fixture.message("om_stop_follow", "Stop this specific ticket now.", addressed=False)
+            follow = smoke.fixture.message(
+                "om_stop_follow", ("Additional context. " * 20) + "Stop this specific ticket now.", addressed=False,
+            )
             follow["event"]["message"].update(thread_id="omt_stop_fixture", root_id="om_stop_fixture")
             smoke.fixture.FIXTURE.emit(follow)
 

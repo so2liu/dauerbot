@@ -328,33 +328,58 @@ impl std::fmt::Display for VisibleBlocker {
 
 impl std::error::Error for VisibleBlocker {}
 
-fn fatal_provider_error(screen: &str) -> Option<String> {
-    const INDICATORS: &[&str] = &[
-        "404 not found",
-        "knows no model",
-        "model_not_found",
-        "invalid model",
-        "unauthorized",
-        "invalid api key",
-    ];
-    screen
+fn fatal_provider_error(agent: &str, screen: &str, native_error: bool) -> Option<String> {
+    for line in screen
         .lines()
         .rev()
         .filter(|line| !line.trim().is_empty())
         .take(8)
-        .find_map(|line| {
-            let lower = line.to_ascii_lowercase();
-            let indicator = INDICATORS
+    {
+        let line = line.trim();
+        // Codex uses a separate error cell and Claude labels API failures.
+        // Other terminal text only supplies details after HERDR reports an error.
+        let diagnostic = match agent {
+            "codex" => line.strip_prefix("■ "),
+            "claude" => line.strip_prefix("API Error: "),
+            _ => None,
+        }
+        .or_else(|| native_error.then(|| line.strip_prefix("Error: ").unwrap_or(line)));
+        let Some(diagnostic) = diagnostic else {
+            continue;
+        };
+        let cause = diagnostic
+            .strip_prefix("unexpected status ")
+            .unwrap_or(diagnostic);
+        let lower = cause.to_ascii_lowercase();
+        if lower == "401" || lower.starts_with("401 ") || lower.starts_with("unauthorized") {
+            return Some("401 Unauthorized".into());
+        }
+        if lower.starts_with("invalid api key") {
+            return Some("Invalid API key".into());
+        }
+        if lower == "404"
+            || ["404 ", "model_not_found", "invalid model", "knows no model"]
                 .iter()
-                .find(|indicator| lower.contains(**indicator))?;
-            if matches!(*indicator, "unauthorized" | "invalid api key") {
-                // Authentication diagnostics sometimes echo key material.
-                let start = lower.find(indicator)?;
-                return Some(line[start..start + indicator.len()].to_owned());
-            }
-            let (safe, _) = crate::manager_context::clean(line.trim());
-            Some(safe.trim().chars().take(400).collect())
-        })
+                .any(|prefix| lower.starts_with(prefix))
+        {
+            let body = cause.split_once(", url:").map_or(cause, |(body, _)| body);
+            let (safe, _, redacted) = herdr::terminal_control::present_screen(body);
+            return Some(if redacted {
+                if lower.starts_with("404") {
+                    "404 Not Found".into()
+                } else {
+                    "Model unavailable".into()
+                }
+            } else {
+                crate::manager_context::clean(&safe)
+                    .0
+                    .chars()
+                    .take(400)
+                    .collect()
+            });
+        }
+    }
+    None
 }
 
 #[derive(Debug)]
@@ -372,7 +397,7 @@ async fn terminal_screen(cfg: &Config, worker: &Project) -> Result<(String, Valu
     let raw = herdr::screen(cfg, worker, 16).await?;
     let observed = herdr::observe(cfg, worker).await?;
     manager_workers::check_plain_target(worker, &observed)?;
-    Ok((herdr::terminal_control::present_screen(&raw).0, observed))
+    Ok((raw, observed))
 }
 
 pub(crate) async fn dispatch(
@@ -399,7 +424,9 @@ pub(crate) async fn dispatch(
             let record = herdr::observe(cfg, worker).await?;
             manager_workers::check_plain_target(worker, &record)?;
             let (screen, record) = terminal_screen(cfg, worker).await?;
-            if let Some(reason) = fatal_provider_error(&screen) {
+            if record["status"]["state"] == "error"
+                && let Some(reason) = fatal_provider_error(&worker.agent, &screen, true)
+            {
                 return Err(ProviderFailure(reason).into());
             }
             if visible_blocker(&screen) {
@@ -643,7 +670,6 @@ pub(crate) async fn collect(
             .await
             .ok()
             .and_then(Result::ok)
-            .map(|(screen, _)| screen)
     } else {
         None
     };
@@ -651,8 +677,22 @@ pub(crate) async fn collect(
         let now = db::now();
         let report = read_result(Path::new(&worker.path), worker, &candidate.run);
         let awaiting = matches!(candidate.status.as_str(), "submitted" | "running");
-        let fatal = if (awaiting || candidate.status == "uncertain") && report.is_none() {
-            screen.as_deref().and_then(fatal_provider_error)
+        let fatal = if awaiting && report.is_none() {
+            screen.as_ref().and_then(|(screen, record)| {
+                // A known native sequence must advance after this input.
+                let current = record["state_change_seq"].as_i64();
+                candidate
+                    .seq
+                    .is_none_or(|old| current.is_some_and(|seq| seq > old))
+                    .then(|| {
+                        fatal_provider_error(
+                            &worker.agent,
+                            screen,
+                            record["status"]["state"] == "error",
+                        )
+                    })
+                    .flatten()
+            })
         } else {
             None
         };
@@ -690,14 +730,11 @@ pub(crate) async fn collect(
             &worker.generation,
             &candidate.run
         )?);
-        if screen.is_some() && !candidate.ticketed {
-            result["terminal_excerpt"] = json!(screen.as_deref().map(|text| {
-                crate::manager_context::clean(text)
-                    .0
-                    .chars()
-                    .take(1500)
-                    .collect::<String>()
-            }));
+        if let Some((screen, _)) = &screen
+            && !candidate.ticketed
+        {
+            let (screen, _, _) = herdr::terminal_control::present_screen(screen);
+            result["terminal_excerpt"] = json!(screen.chars().take(1500).collect::<String>());
         }
         result["semantic_task_success"] = json!("unconfirmed");
         let project = worker.id.clone();
@@ -872,16 +909,33 @@ mod tests {
     #[test]
     fn fatal_provider_diagnostic_keeps_cause_and_preflight_phase() {
         let cause = fatal_provider_error(
-            "Thinking\nError: 404 Not Found, provider knows no model gpt-stale\n",
+            "codex",
+            "Thinking\n■ unexpected status 404 Not Found: provider knows no model gpt-stale\n",
+            false,
         )
         .unwrap();
         assert!(cause.contains("404 Not Found") && cause.contains("gpt-stale"));
-        assert!(fatal_provider_error("HTTP 503: temporarily unavailable").is_none());
+        for output in [
+            "test rejects_unauthorized_requests ... ok",
+            "Error: 404 Not Found",
+            "test provider_knows_no_model ... ok",
+            "■ unexpected status 503 Service Unavailable",
+        ] {
+            assert!(fatal_provider_error("codex", output, false).is_none());
+        }
+        assert_eq!(
+            fatal_provider_error("pi", "Error: model_not_found: gpt-stale", true).as_deref(),
+            Some("model_not_found: gpt-stale")
+        );
         let secret = "unpublished-fixture-key";
-        assert!(
-            !fatal_provider_error(&format!("invalid api key: {secret}"))
-                .unwrap()
-                .contains(secret)
+        assert_eq!(
+            fatal_provider_error(
+                "claude",
+                &format!("API Error: Invalid API key: {secret}"),
+                false
+            )
+            .as_deref(),
+            Some("Invalid API key"),
         );
         let failure = anyhow::Error::new(io::Error::from(io::ErrorKind::PermissionDenied))
             .context("Writing the worker assignment");
