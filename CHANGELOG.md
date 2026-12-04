@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0 — 2026-12-05
+
+### Added
+
+- Managed requests now open tickets with dedicated work directories. Each worker receives the original message, attachments, quoted reply, and available topic context. Feishu follow-ups go directly to the subscribed tickets, and workers can return unrelated requests to Manager for routing. (#195)
+- Feishu cards show ticket acknowledgments, questions, and results. A ticket requester can use **Stop Ticket** to cancel queued work and terminate the ticket's active worker. Manager can confirm a stop and open a replacement ticket in the same turn. (#195)
+- Workers can report when a result is ready, blocked, failed, or waiting for a decision. Manager shows the configured and launched worker models and reports confirmed provider failures with their cause. (#195)
+
+### Fixed
+
+- Complete silent Manager turns with a scoped Feishu reply and track delegated work until it has a report or a delivery outcome. Preserve uncertain sends to avoid duplicate replies. (#193)
+- Keep an unmentioned reply to a bot's message with that bot, even when several projects subscribe to the same group topic. (#195)
+
 ## 0.6.19 — 2026-11-24
 
 ### Changed
