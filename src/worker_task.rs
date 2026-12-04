@@ -599,7 +599,9 @@ fn pending_results(c: &Connection, worker: &Project) -> Result<Vec<Candidate>> {
            AND r.status IN ('submitted','running','settled','failed','uncertain')
            AND (json_extract(e.payload,'$.worker_result.run_id') IS NOT r.id
                 OR json_extract(e.payload,'$.worker_result.status')='result_missing'
-                OR (r.status IN ('submitted','running') AND json_extract(e.payload,'$.worker_result.reported_status')='human_action'))
+                OR (json_extract(e.payload,'$.worker_result.reported_status')='human_action'
+                    AND (r.status IN ('submitted','running') OR (r.ticket_id IS NOT NULL AND NOT EXISTS(
+                        SELECT 1 FROM work_runs newer WHERE newer.ticket_id=r.ticket_id AND newer.rowid>r.rowid)))))
            AND NOT EXISTS(SELECT 1 FROM work_runs newer WHERE newer.event_id=e.id AND newer.rowid>r.rowid)
          ORDER BY r.rowid LIMIT 12",
     )?;
@@ -764,9 +766,7 @@ pub(crate) async fn collect(
                 tx.execute("UPDATE work_events SET status='delivered',updated_at=? WHERE id=? AND status='submitted'",
                     params![now,event.id])?;
             }
-            if candidate.report_status.as_deref() != Some("reported") {
-                record_report(&tx, event, &run, result)?;
-            }
+            record_report(&tx, event, &run, result)?;
             tx.commit()?;
             if let Some(reason) = &fatal {
                 manager_workers::fail(c, &project, &generation, reason)?;
@@ -789,6 +789,24 @@ fn record_report(
         |r| r.get::<_, String>(0),
     )?;
     if latest != run.id {
+        return Ok(());
+    }
+    let previous = &event.payload["worker_result"];
+    if previous["run_id"] == run.id
+        && previous["status"] == "reported"
+        && (result["status"] != "reported"
+            || [
+                "reported_status",
+                "summary",
+                "changes",
+                "evidence",
+                "question",
+                "handback_event",
+                "handback_reason",
+            ]
+            .iter()
+            .all(|field| previous[*field] == result[*field]))
+    {
         return Ok(());
     }
     if let Some(ticket) = &run.ticket_id {
@@ -842,8 +860,7 @@ fn record_report(
         params![result.to_string(), event.id],
     )?;
     let run = work::run(c, &event.project_id, &run.id)?;
-    let report_status = result["status"].as_str().unwrap_or("result_missing");
-    let stamp = format!("{}:{report_status}", run.status);
+    let stamp = manager::worker_report_stamp(&run.status, &result, run.ticket_id.is_some());
     manager::observation(
         c,
         &event.project_id,
@@ -1150,6 +1167,35 @@ mv "$2.new" "$2"
                 Ok(())
             })
             .unwrap();
+        let ticket = app.db.sync(|c| {
+            let ticket = crate::tickets::create(c, &parent, "local:default", "Question fixture", "event")?;
+            crate::tickets::working(c, &ticket.id, &worker.generation, db::now())?;
+            c.execute("UPDATE work_runs SET ticket_id=? WHERE id='run'", [&ticket.id])?;
+            let event = work::event(c, &parent.id, "event")?;
+            let run = work::run(c, &parent.id, "run")?;
+            record_report(c, event, &run, json!({
+                "status":"reported","reported_status":"human_action","question":"Which branch?","run_id":"run"
+            }))?;
+            assert_eq!(crate::tickets::get(c, &parent.id, "local:default", &ticket.id)?.stage, "waiting_human");
+            Ok(ticket)
+        }).unwrap();
+        // The same RESULT.md was replaced after the question, with the run
+        // already settled. The collector must publish the new terminal stage.
+        for _ in 0..4 {
+            collect(&app, &cfg, &worker, None).await.unwrap();
+        }
+        app.db.sync(|c| {
+            let updated = crate::tickets::get(c, &parent.id, "local:default", &ticket.id)?;
+            assert_eq!(updated.stage, "ready");
+            assert!(updated.question.is_none());
+            let notifications: i64 = c.query_row(
+                "SELECT count(*) FROM manager_inputs WHERE json_extract(payload,'$.ticket_id')=?
+                 AND json_extract(payload,'$.worker_report.reported_status') IN ('human_action','ready')",
+                [&ticket.id], |r| r.get(0),
+            )?;
+            assert_eq!(notifications, 2);
+            Ok(())
+        }).unwrap();
         server.abort();
     }
 

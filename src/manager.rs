@@ -1183,6 +1183,16 @@ fn repair_finished(c: &Connection, project: &str) -> Result<()> {
     )?;
     Ok(())
 }
+pub(crate) fn worker_report_stamp(status: &str, report: &Value, ticketed: bool) -> String {
+    if ticketed && !report.is_null() {
+        let digest = Sha256::digest(report.to_string().as_bytes());
+        format!("{status}:{digest:x}")
+    } else {
+        report["status"].as_str().map_or_else(|| status.to_owned(),
+            |report_status| format!("{status}:{report_status}"))
+    }
+}
+
 /// Durable observations contain receipts, never invented task-completion signals.
 fn observe(c: &Connection, project: &str) -> Result<()> {
     let rows=c.prepare("SELECT id,status,content,attachment FROM messages WHERE project_id=? AND direction='out' AND status IN ('sent','failed','uncertain') AND json_extract(attachment,'$.manager_effect') IS NULL AND json_extract(attachment,'$.manager_notice') IS NULL AND json_extract(attachment,'$.autonomy_publication_revision') IS NULL AND created_at >= COALESCE((SELECT MIN(created_at) FROM work_events WHERE project_id=? AND source IN ('management','manager_worker')),9223372036854775807) ORDER BY rowid DESC LIMIT 32")?.query_map(params![project,project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1229,8 +1239,7 @@ fn observe(c: &Connection, project: &str) -> Result<()> {
     for (id, status, error, origin, event, generation, result, ticket) in runs {
         let result: Value = result.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(|result| result["run_id"] == id).unwrap_or(Value::Null);
-        let stamp = result["status"].as_str().map_or_else(|| status.clone(),
-            |report_status| format!("{status}:{report_status}"));
+        let stamp = worker_report_stamp(&status, &result, ticket.is_some());
         observation(
             c,
             project,

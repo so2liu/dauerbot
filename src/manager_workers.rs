@@ -563,9 +563,9 @@ async fn launch(app: &App, mut p: Project) -> Result<()> {
     let selection = app.db.call(move |c| models::load(c, &id, &agent)).await?;
     if let Some(selection) = &selection
         && let Ok(catalog) = models::discover(&p, Some(selection.clone())).await
-        && let Some(warning) = models::preference_warning(&catalog)
+        && let Some(error) = models::preference_error(&catalog)
     {
-        anyhow::bail!("{warning}");
+        anyhow::bail!("{error}");
     }
     let argv = adapter::plain_worker_args(&p, selection.as_ref())?;
     let resolved = resolve_program(&p, &argv[0]).await;
