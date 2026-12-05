@@ -183,6 +183,7 @@ fn has_reply(c: &Connection, project: &str, input: &str, route: &Route) -> Resul
            AND (m.status IN ('sending','uncertain')
                 OR COALESCE(json_extract(m.attachment,'$.discussion_intent'),'result')!='progress')
            AND (f.run_id IN ({INPUT_RUNS})
+                OR json_extract(m.attachment,'$.ticket_origin')=?9
                 OR json_extract(m.attachment,'$.discussion_scope')=?9
                 OR (json_extract(m.attachment,'$.task_worker_generation') IS NOT NULL AND
                     json_extract(m.attachment,'$.reply_to_message_id')=?5)

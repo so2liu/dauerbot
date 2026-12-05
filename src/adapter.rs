@@ -139,6 +139,25 @@ pub(crate) fn plain_worker_args(
     Ok(argv)
 }
 
+pub(crate) fn worker_mcp_args(
+    argv: &mut Vec<String>,
+    agent: &str,
+    entry: &Value,
+    config: &Path,
+) -> bool {
+    match agent {
+        "codex" => argv.extend([
+            "-c".into(),
+            format!("mcp_servers.dauerbot_worker.command={}", entry["command"]),
+            "-c".into(),
+            format!("mcp_servers.dauerbot_worker.args={}", entry["args"]),
+        ]),
+        "claude" => argv.extend(["--mcp-config".into(), config.to_string_lossy().into()]),
+        _ => return false,
+    }
+    true
+}
+
 /// Verify native CLI availability without inspecting or changing login state.
 /// The version command runs through the login shell used for native launches.
 pub(crate) async fn plain_worker_available(p: &Project) -> bool {
@@ -270,6 +289,33 @@ mod tests {
             project.agent = agent.into();
             assert_eq!(plain_worker_args(&project, None).unwrap(), [agent]);
         }
+        let entry = json!({"command":"/private dir/hfb","args":["mcp","--mode","worker","--credentials","/private dir/credentials.json"]});
+        let file = Path::new("/private dir/worker-mcp.json");
+        for agent in ["pi", "agy", "custom"] {
+            let mut argv = vec![agent.to_owned(), "--native-arg".into()];
+            let expected = argv.clone();
+            assert!(!worker_mcp_args(&mut argv, agent, &entry, file));
+            assert_eq!(argv, expected);
+        }
+        let mut codex = vec!["codex".into(), "--no-daemon".into()];
+        assert!(worker_mcp_args(&mut codex, "codex", &entry, file));
+        assert_eq!(
+            codex,
+            [
+                "codex",
+                "--no-daemon",
+                "-c",
+                r#"mcp_servers.dauerbot_worker.command="/private dir/hfb""#,
+                "-c",
+                r#"mcp_servers.dauerbot_worker.args=["mcp","--mode","worker","--credentials","/private dir/credentials.json"]"#,
+            ]
+        );
+        let mut claude = vec!["claude".into()];
+        assert!(worker_mcp_args(&mut claude, "claude", &entry, file));
+        assert_eq!(
+            claude,
+            ["claude", "--mcp-config", "/private dir/worker-mcp.json"]
+        );
         project.agent = "custom".into();
         project.extra_args = [
             "/usr/bin/true",

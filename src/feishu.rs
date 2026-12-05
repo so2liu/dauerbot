@@ -209,7 +209,9 @@ pub async fn send(
         ("interactive", card.clone())
     } else if let Some(path) = m.attachment["path"].as_str() {
         let form = async {
-            let path = if m.attachment["manager_effect"].is_string() {
+            let path = if m.attachment["ticket_delivery"] == true {
+                crate::ticket_feishu::ticket_file(p, Path::new(path))?
+            } else if m.attachment["manager_effect"].is_string() {
                 manager_file(p, Path::new(path))?
             } else {
                 allowed_file(p, Path::new(path), &app.dir)?

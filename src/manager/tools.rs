@@ -68,6 +68,7 @@ pub(crate) enum Purpose {
 struct DelegateArgs {
     title: String,
     note: Option<String>,
+    ack: Option<String>,
     target_cli: Option<String>,
     source_event_id: Option<String>,
     ticket_id: Option<String>,
@@ -79,11 +80,13 @@ impl DelegateArgs {
             !self.title.trim().is_empty() && self.title.chars().count() <= 120,
             "title must contain 1 to 120 characters"
         );
-        if let Some(note) = &self.note {
-            ensure!(
-                note.chars().count() <= 120 && note.split_whitespace().count() <= 30,
-                "note must contain at most 120 Unicode characters and 30 words"
-            );
+        for (field, text) in [("note", &self.note), ("ack", &self.ack)] {
+            if let Some(text) = text {
+                ensure!(
+                    text.chars().count() <= 120 && text.split_whitespace().count() <= 30,
+                    "{field} must contain at most 120 Unicode characters and 30 words"
+                );
+            }
         }
         Ok(())
     }
@@ -264,7 +267,10 @@ async fn perform(
                 }
             };
             let _guard = lock.lock().await;
-            accept_delegation(app, ctx, args, &channel, &request, origin, agent).await
+            let result =
+                accept_delegation(app, ctx, args, &channel, &request, origin, agent).await?;
+            app.notify.notify_one();
+            Ok(result)
         }
         "steer_worker" => {
             let args: SteerArgs = serde_json::from_value(call.arguments)?;
@@ -458,6 +464,10 @@ async fn perform(
                     a.ticket_id,
                 )
             };
+            ensure!(
+                ticket_id.is_none(),
+                "The daemon delivers ticket cards and files"
+            );
             crate::feishu::recipient_type(&to)?;
             ensure!(
                 !text.trim().is_empty() || path.is_some(),
@@ -465,7 +475,6 @@ async fn perform(
             );
             let context = ctx.clone();
             let request = effect.to_owned();
-            let scope = channel.to_owned();
             let message = app
                 .db
                 .call(move |c| {
@@ -487,21 +496,9 @@ async fn perform(
                     }
                     let binding =
                         crate::bot::get(&tx, &p.id)?.context("Connect this project's bot first")?;
-                    let ticket = ticket_id.as_deref()
-                        .map(|id| tickets::get(&tx, &p.id, &scope, id)).transpose()?;
-                    validate_purpose(purpose, ticket.as_ref())?;
+                    validate_purpose(purpose, None)?;
                     let mut attachment =
                         json!({"to":to,"manager_effect":request,"reply_to_message_id":anchor,"purpose":purpose});
-                    let mut text = text;
-                    if let Some(ticket) = &ticket {
-                        attachment["ticket_id"] = json!(ticket.id);
-                        if path.is_none() && matches!(purpose, Purpose::Ack | Purpose::Result | Purpose::Attention) {
-                            if matches!(purpose, Purpose::Attention) {
-                                text = ticket.question.clone().unwrap_or_default();
-                            }
-                            attachment["interactive_card"] = crate::ticket_feishu::card(&tx, ticket, purpose, &text)?;
-                        }
-                    }
                     if matches!(intent, Some(ReplyIntent::Progress)) || matches!(purpose, Purpose::Ack | Purpose::Attention) {
                         attachment["discussion_intent"] = json!("progress");
                     }
@@ -653,6 +650,12 @@ async fn accept_delegation(
         let id = queue_ticket(&tx, &p, &ticket, &origin, TicketAssignment {
             request: &request, channel: &channel, agent: &agent, note: args.note.as_deref(), direct: false,
         })?;
+        if args.ticket_id.is_none() {
+            let default_ack = format!("Accepted: {}", ticket.title);
+            let ack = args.ack.as_deref().filter(|text| !text.trim().is_empty()).unwrap_or(&default_ack);
+            crate::ticket_feishu::enqueue(&tx, &p.id, &ticket, "accepted", ack,
+                crate::ticket_feishu::Delivery::Accepted)?;
+        }
         tx.commit()?;
         Ok(json!({"effect_id":request,"event_id":id,"ticket_id":ticket.id,"status":"queued",
             "worker_agent":agent,"work_queued":true,"assignment_pending":true}))
@@ -782,7 +785,7 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "Create a ticket or attach a trusted request to an existing ticket. The host passes the user's original request and context to the worker.",
-            json!({"title":{"type":"string","maxLength":120},"note":{"type":"string","maxLength":120},"target_cli":{"type":"string","enum":["codex","claude","pi","agy","custom"]},"source_event_id":{"type":"string"},"ticket_id":{"type":"string"}}),
+            json!({"title":{"type":"string","maxLength":120},"note":{"type":"string","maxLength":120},"ack":{"type":"string","maxLength":120,"description":"One brief acceptance sentence, up to 30 words, delivered by the host."},"target_cli":{"type":"string","enum":["codex","claude","pi","agy","custom"]},"source_event_id":{"type":"string"},"ticket_id":{"type":"string"}}),
             vec!["title"],
         ),
         (
@@ -802,12 +805,12 @@ pub(crate) fn definitions() -> Vec<ToolDefinition> {
         ),
         (
             "Send Markdown to a recipient or Feishu topic.",
-            json!({"to":{"type":"string"},"text":{"type":"string"},"reply_to_message_id":reply_to,"purpose":purpose,"ticket_id":{"type":"string"}}),
+            json!({"to":{"type":"string"},"text":{"type":"string"},"reply_to_message_id":reply_to,"purpose":purpose}),
             vec!["to", "text"],
         ),
         (
             "Send a regular file to a recipient or Feishu topic. Relative paths start at the project workspace. Use send_md with the same anchor for accompanying text in a topic.",
-            json!({"to":{"type":"string"},"path":{"type":"string"},"reply_to_message_id":reply_to,"purpose":purpose,"ticket_id":{"type":"string"}}),
+            json!({"to":{"type":"string"},"path":{"type":"string"},"reply_to_message_id":reply_to,"purpose":purpose}),
             vec!["to", "path"],
         ),
         (
@@ -854,13 +857,15 @@ mod tests {
                 }),
             )
             .route(
-                "/open-apis/im/v1/messages/om_follow/reply",
-                post(|| async {
-                    Json(
-                        json!({"code":0,"data":{"message_id":"om_stopped","chat_id":"oc_ticket",
-                    "root_id":"om_request","thread_id":"omt_ticket"}}),
-                    )
-                }),
+                "/open-apis/im/v1/messages/{anchor}/reply",
+                post(
+                    |axum::extract::Path(anchor): axum::extract::Path<String>| async move {
+                        Json(
+                            json!({"code":0,"data":{"message_id":format!("om_card_{anchor}"),
+                        "chat_id":"oc_ticket","root_id":"om_request","thread_id":"omt_ticket"}}),
+                        )
+                    },
+                ),
             );
         let server = tokio::spawn(async move { axum::serve(listener, feishu).await.unwrap() });
 
@@ -942,7 +947,8 @@ mod tests {
         };
         let send = json!({"to":"oc_ticket","reply_to_message_id":"om_follow","text":"Stopped.",
             "purpose":"result","ticket_id":ticket.id});
-        let delegate = json!({"title":"New task","target_cli":"custom"});
+        let delegate =
+            json!({"title":"New task","target_cli":"custom","ack":"I’ll handle the new task."});
         assert!(
             invoke("delegate", delegate.clone()).await?["error"]
                 .as_str()
@@ -965,13 +971,20 @@ mod tests {
 
         let stop = invoke("stop_ticket", json!({"ticket_id":ticket.id})).await?;
         assert_eq!(stop["state"], "stopped");
-        let sent = invoke("send_md", send).await?;
-        assert_eq!(sent["status"], "sent", "{sent}");
-        let message = app.db.message(sent["outbox_id"].as_str().unwrap()).await?;
+        assert!(invoke("send_md", send).await?["error"].is_string());
         assert_eq!(
-            message.attachment["interactive_card"]["header"]["template"],
+            invoke("stop_ticket", json!({"ticket_id":ticket.id})).await?["state"],
+            "stopped"
+        );
+        let stopped = app.db.pending("out").await?;
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(stopped[0].attachment["reply_to_message_id"], "om_request");
+        assert_eq!(
+            stopped[0].attachment["interactive_card"]["header"]["template"],
             "grey"
         );
+        app.send_out(&stopped[0].id).await?;
+        assert_eq!(app.db.message(&stopped[0].id).await?.status, "sent");
         let queued = invoke("delegate", delegate).await?;
         assert_eq!(queued["status"], "queued", "{queued}");
         let new = queued["ticket_id"].as_str().unwrap();
@@ -984,23 +997,38 @@ mod tests {
             assert!(check_follow_up_tool(c, &context.run, "send_file").is_err());
             Ok(())
         })?;
+        let accepted = app.db.pending("out").await?;
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].content, "I’ll handle the new task.");
+        let card = &accepted[0].attachment["interactive_card"];
+        assert_eq!(card["header"]["template"], "blue");
+        assert_eq!(card["header"]["title"]["content"], "Accepted · New task");
+        assert_eq!(
+            card["body"]["elements"][2]["text"]["content"],
+            "Stop Ticket"
+        );
+        assert_eq!(accepted[0].attachment["reply_to_message_id"], "om_follow");
+        app.send_out(&accepted[0].id).await?;
+        assert_eq!(app.db.message(&accepted[0].id).await?.status, "sent");
         server.abort();
         Ok(())
     }
 
     #[test]
-    fn routing_note_has_independent_unicode_and_word_limits() {
-        let args = |note| DelegateArgs {
-            title: "Route this".into(),
-            note: Some(note),
-            target_cli: None,
-            source_event_id: None,
-            ticket_id: None,
-        };
-        assert!(args("汉".repeat(120)).validate().is_ok());
-        assert!(args("汉".repeat(121)).validate().is_err());
-        assert!(args(vec!["说"; 31].join("\u{3000}")).validate().is_err());
-        assert!(args(vec!["说"; 30].join("\u{3000}")).validate().is_ok());
+    fn routing_note_and_ack_have_independent_unicode_and_word_limits() -> Result<()> {
+        for field in ["note", "ack"] {
+            for (text, valid) in [
+                ("汉".repeat(120), true),
+                ("汉".repeat(121), false),
+                (vec!["说"; 31].join("\u{3000}"), false),
+                (vec!["说"; 30].join("\u{3000}"), true),
+            ] {
+                let args: DelegateArgs =
+                    serde_json::from_value(json!({"title":"Route this", field:text}))?;
+                assert_eq!(args.validate().is_ok(), valid, "{field}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

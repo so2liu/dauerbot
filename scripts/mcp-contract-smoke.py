@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,7 @@ def main():
     env.update(HOME=str(home), XDG_CONFIG_HOME=str(run / "xdg"), XDG_STATE_HOME=str(run / "state"), SHELL="/bin/sh")
     herdr = str(Path(shutil.which("herdr")).resolve())
     session = "upgrade-" + run.name
+    env["HERDR_SESSION"] = session
     class ContractHandler(Handler):
         def do_POST(self):
             if self.path.startswith("/open-apis/im/v1/messages"):
@@ -156,6 +158,12 @@ def main():
         (data / "updates/service-identity.json").write_text(json.dumps(identity))
         api("/service/shutdown", {})
         daemon.wait(timeout=20)
+        # Version 0.4.7 predates the standalone marker. Exercise the
+        # supported standalone mode while retaining the actual published MCP.
+        with sqlite3.connect(data / "bridge.sqlite3") as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS standalone_projects(
+                          project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE)""")
+            db.execute("INSERT OR IGNORE INTO standalone_projects(project_id) VALUES(?)", (key,))
         # Replace only the fixture's mutable source; the original live stdio
         # process and retained immutable executable are deliberately untouched.
         replacement = executable.with_name("hfb.next")
@@ -220,25 +228,32 @@ def main():
         modern_credentials.parent.mkdir(parents=True)
         modern_credentials.write_text(json.dumps({"url":f"http://127.0.0.1:{modern_server.server_port}", "project":"project",
                                                  "token":"contract-token", "generation":"contract-generation", "mcp_contract":1}))
-        modern = subprocess.Popen([str(binary), "mcp", "--credentials", str(modern_credentials)],
-                                  env={**env,"HERDR_PANE_ID":"fixture-pane"}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True)
+        requests = [{"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-06-18", "capabilities":{}, "clientInfo":{"name":"contract","version":"1"}}},
+                    {"jsonrpc":"2.0", "method":"notifications/initialized"},
+                    {"jsonrpc":"2.0", "id":2, "method":"tools/list"}]
         try:
-            requests = [{"jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-06-18", "capabilities":{}, "clientInfo":{"name":"contract","version":"1"}}},
-                        {"jsonrpc":"2.0", "method":"notifications/initialized"},
-                        {"jsonrpc":"2.0", "id":2, "method":"tools/list"}]
-            for request in requests:
-                modern.stdin.write(json.dumps(request) + "\n")
-            modern.stdin.flush()
-            first = json.loads(modern.stdout.readline())
-            second = json.loads(modern.stdout.readline())
-            assert first["id"] == 1 and second["id"] == 2
-            assert {tool["name"] for tool in second["result"]["tools"]} == {"send_md","send_file","schedule_run"}
+            for mode, names in [
+                ("standalone", {"send_md", "send_file", "schedule_run"}),
+                ("worker", {"report_ticket", "handback_message"}),
+            ]:
+                with subprocess.Popen([str(binary), "mcp", "--mode", mode, "--credentials", str(modern_credentials)],
+                                      env={**env,"HERDR_PANE_ID":"fixture-pane"}, stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=log, text=True) as process:
+                    try:
+                        for request in requests:
+                            process.stdin.write(json.dumps(request) + "\n")
+                        process.stdin.flush()
+                        first = json.loads(process.stdout.readline())
+                        second = json.loads(process.stdout.readline())
+                        assert first["id"] == 1 and second["id"] == 2
+                        assert {tool["name"] for tool in second["result"]["tools"]} == names
+                    finally:
+                        process.terminate()
+                        process.wait(timeout=5)
             assert len(modern_requests) == 1 and modern_requests[0][0].endswith("/register")
         finally:
-            modern.terminate()
-            modern.wait(timeout=5)
             modern_server.shutdown()
-        checks.append("Modern explicit contract1 stdio starts against a differing engine API999 registration with no /state probe or engine identity coupling")
+        checks.append("Standalone exposes its original three tools and uses the contract1 registration across engine APIs; worker mode exposes only its two reporting tools without standalone registration")
         evidence = {"passed": True, "checks": checks, "run_dir": str(run), "published_version": "0.4.7", "public_api": 7,
                     "old_companion_sha256": companion_hash, "candidate_binary_sha256":hashlib.sha256(executable.read_bytes()).hexdigest(), "before": launch, "after_mcp_restart": restarted,
                     "queued_message": queued["id"], "native_session": original["native_session"],

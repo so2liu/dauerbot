@@ -20,12 +20,22 @@ pub(crate) fn migrate(c: &Connection) -> Result<()> {
             generation TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
             agent TEXT NOT NULL, token TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, error TEXT NOT NULL DEFAULT '',
             execution TEXT NOT NULL DEFAULT 'null', native_session TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL, origin_event_id TEXT
+            created_at INTEGER NOT NULL, origin_event_id TEXT, report_token TEXT NOT NULL DEFAULT ''
         );
         DROP INDEX IF EXISTS manager_worker_active_cli;
         CREATE INDEX IF NOT EXISTS manager_worker_project_cli
         ON manager_workers(project_id,agent,state);",
     )?;
+    let has_report_token: bool = c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('manager_workers') WHERE name='report_token')",
+        [], |row| row.get(0),
+    )?;
+    if !has_report_token {
+        c.execute(
+            "ALTER TABLE manager_workers ADD COLUMN report_token TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -482,6 +492,15 @@ async fn resolve_program(worker: &Project, program: &str) -> Option<PathBuf> {
 /// An unhooked worker can prove terminal ownership and a foreground CLI
 /// without a provider hook, agent ID, or MCP connection.
 pub(crate) fn check_plain_target(p: &Project, record: &Value) -> Result<()> {
+    check_plain_identity(p, record)?;
+    ensure!(
+        !matches!(record["status"]["state"].as_str(), Some("blocked" | "error")),
+        "Worker terminal needs attention"
+    );
+    Ok(())
+}
+
+pub(crate) fn check_plain_identity(p: &Project, record: &Value) -> Result<()> {
     herdr::check_pane_ownership(p, record)?;
     let expected = p.execution["worker_program"]
         .as_str()
@@ -533,13 +552,6 @@ pub(crate) fn check_plain_target(p: &Project, record: &Value) -> Result<()> {
         "The expected CLI is not in the owned terminal foreground"
     );
     herdr::check_native_resume(p, record)?;
-    ensure!(
-        !matches!(
-            record["status"]["state"].as_str(),
-            Some("blocked" | "error")
-        ),
-        "Worker terminal needs attention"
-    );
     Ok(())
 }
 
@@ -567,11 +579,42 @@ async fn launch(app: &App, mut p: Project) -> Result<()> {
     {
         anyhow::bail!("{error}");
     }
-    let argv = adapter::plain_worker_args(&p, selection.as_ref())?;
+    let mut argv = adapter::plain_worker_args(&p, selection.as_ref())?;
+    let report_token = if matches!(p.agent.as_str(), "codex" | "claude") {
+        let dir = app.dir.join("sessions").join(&p.id).join(&p.generation);
+        config::private_dir(&dir)?;
+        let credentials = dir.join("worker-credentials.json");
+        let token = db::id();
+        config::write_private(
+            &credentials,
+            &serde_json::to_vec(&mcp::Credentials {
+                url: cfg.url(),
+                project: p.id.clone(),
+                token: token.clone(),
+                generation: p.generation.clone(),
+                mcp_contract: None,
+            })?,
+        )?;
+        let entry = json!({"command":app.companion()?,"args":["mcp","--mode","worker","--credentials",credentials]});
+        let worker_config = dir.join("worker-mcp.json");
+        if p.agent == "claude" {
+            config::write_private(
+                &worker_config,
+                &serde_json::to_vec(&json!({
+                    "mcpServers":{"dauerbot_worker":entry}
+                }))?,
+            )?;
+        }
+        adapter::worker_mcp_args(&mut argv, &p.agent, &entry, &worker_config);
+        token
+    } else {
+        String::new()
+    };
     let resolved = resolve_program(&p, &argv[0]).await;
     p.execution = herdr::prepare_plain_worker(&cfg, &p, &argv, &p.generation).await?;
     p.execution["api_protocol"] = json!(crate::api::PROTOCOL);
     p.execution["plain_worker"] = json!(true);
+    p.execution["worker_mcp"] = json!(!report_token.is_empty());
     p.execution["running_model"] = json!(selection.as_ref().map(|s| &s.model));
     p.execution["worker_program"] = json!(argv[0]);
     p.execution["worker_program_resolved"] = json!(resolved);
@@ -580,8 +623,8 @@ async fn launch(app: &App, mut p: Project) -> Result<()> {
     let saved = p.clone();
     app.db.call(move |c| {
         let tx = c.unchecked_transaction()?;
-        ensure!(tx.execute("UPDATE manager_workers SET execution=? WHERE project_id=? AND generation=? AND state='starting'",
-            params![saved.execution.to_string(),saved.id,saved.generation])?==1,"Worker startup revoked");
+        ensure!(tx.execute("UPDATE manager_workers SET execution=?,report_token=? WHERE project_id=? AND generation=? AND state='starting'",
+            params![saved.execution.to_string(),report_token,saved.id,saved.generation])?==1,"Worker startup revoked");
         tx.execute("INSERT INTO work_executions(generation,project_id,agent,terminal,status,last_activity,created_at,updated_at)
             VALUES(?,?,?,?,'running',?,?,?)",params![saved.generation,saved.id,saved.agent,saved.terminal,db::now(),db::now(),db::now()])?;
         tx.commit()?;
@@ -666,16 +709,50 @@ pub(crate) fn fail(c: &Connection, project: &str, generation: &str, reason: &str
     let tx = c.unchecked_transaction()?;
     let changed = tx.execute("UPDATE manager_workers SET state='unavailable',error=? WHERE generation=? AND project_id=? AND state IN ('reserved','starting','ready')",
         params![reason,generation,project])?;
-    if changed != 0 {
+    let pending = tx
+        .prepare(
+            "SELECT id,json_extract(payload,'$.ticket_id') FROM work_events
+         WHERE project_id=? AND source='manager_worker' AND status='worker_waiting'
+         AND json_extract(payload,'$.target_generation')=? ORDER BY rowid",
+        )?
+        .query_map(params![project, generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut direct = tx.query_row(
+        "SELECT COALESCE(json_extract(e.payload,'$.worker_result.ticket_delivery'),0)=1
+           AND COALESCE(json_extract(e.payload,'$.worker_result.reported_status'),'')='failed'
+           AND json_extract(e.payload,'$.worker_result.run_id')=r.id
+         FROM work_runs r JOIN work_events e ON e.id=r.event_id
+         WHERE r.project_id=? AND r.generation=? ORDER BY r.rowid DESC LIMIT 1",
+        params![project,generation], |row| row.get::<_,bool>(0),
+    ).optional()?.unwrap_or(false);
+    for (event, ticket) in pending {
+        if let Some(id) = ticket {
+            crate::tickets::report(&tx, &id, "failed", None, Some(reason))?;
+            let mut ticket = crate::tickets::by_project(&tx, project, &id)?;
+            ticket.worker_generation = Some(generation.to_owned());
+            if ticket.state != "stopped"
+                && crate::ticket_feishu::enqueue(
+                    &tx,
+                    project,
+                    &ticket,
+                    &format!("{event}:launch-failed"),
+                    reason,
+                    crate::ticket_feishu::Delivery::Result {
+                        report: &Value::Null,
+                        files: &[],
+                    },
+                )?
+            {
+                direct = true;
+                tx.execute("UPDATE work_events SET payload=json_set(payload,'$.ticket_delivery',1) WHERE id=?", [&event])?;
+            }
+        }
+    }
+    if changed != 0 && !direct {
         observation(&tx, project, generation, "unavailable", reason)?;
     }
-    tx.execute(
-        "UPDATE tickets SET stage='failed',question=NULL,last_error=?1,updated_at=?2
-         WHERE state!='stopped' AND id IN (SELECT json_extract(payload,'$.ticket_id')
-            FROM work_events WHERE project_id=?3 AND source='manager_worker' AND status='worker_waiting'
-            AND json_extract(payload,'$.target_generation')=?4)",
-        params![reason,db::now(),project,generation],
-    )?;
     tx.execute("UPDATE work_tasks SET status='failed',updated_at=? WHERE id IN
         (SELECT task_id FROM work_events WHERE project_id=? AND source='manager_worker' AND status='worker_waiting' AND json_extract(payload,'$.target_generation')=?)",
         params![db::now(),project,generation])?;

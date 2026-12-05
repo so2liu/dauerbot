@@ -89,6 +89,16 @@ pub(crate) fn get(c: &Connection, project: &str, channel: &str, id: &str) -> Res
     .context("Ticket not found in this channel")
 }
 
+pub(crate) fn by_project(c: &Connection, project: &str, id: &str) -> Result<Ticket> {
+    c.query_row(
+        &format!("SELECT {FIELDS} FROM tickets WHERE id=? AND project_id=?"),
+        params![id, project],
+        row,
+    )
+    .optional()?
+    .context("Ticket not found in this project")
+}
+
 pub(crate) fn list(c: &Connection, project: &str, channel: &str) -> Result<Vec<Ticket>> {
     Ok(c.prepare(&format!(
         "SELECT {FIELDS} FROM tickets WHERE project_id=? AND channel_id=? ORDER BY updated_at DESC,rowid DESC LIMIT 24"

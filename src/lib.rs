@@ -40,6 +40,7 @@ mod tickets;
 pub mod update;
 mod video_preview;
 pub mod work;
+pub mod worker_reporting;
 mod worker_task;
 pub mod workspace;
 
@@ -649,7 +650,10 @@ impl App {
             let publication=repair_lane::validate_outbox(&tx,&message.project_id,&message.attachment)
                 .and_then(|_|manager::validate_outbox(&tx,&message.project_id,&message.attachment))
                 .and_then(|_|manager_workers::validate_outbox(&tx,&message.project_id,&message.attachment))
-                .and_then(|_|autonomy_feishu::validate_publication(&tx,&message.project_id,&message.attachment));
+                .and_then(|_|autonomy_feishu::validate_publication(&tx,&message.project_id,&message.attachment))
+                .and_then(|allowed| if allowed && message.attachment["ticket_delivery"] == true {
+                    ticket_feishu::admit(&tx,&message.project_id,&message.attachment)
+                } else { Ok(allowed) });
             match publication {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),

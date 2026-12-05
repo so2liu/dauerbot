@@ -687,7 +687,7 @@ pub(crate) async fn stop_ticket(
     let id = ticket.id.clone();
     let project = p.clone();
     let scope = ticket.channel.clone();
-    let (cancelled_runs, worker) = app
+    let (cancelled_runs, worker, direct) = app
         .db
         .call(move |c| {
             let tx = c.unchecked_transaction()?;
@@ -698,8 +698,12 @@ pub(crate) async fn stop_ticket(
                 .transpose()?
                 .flatten()
                 .map(|seat| seat.project);
+            let ticket = tickets::get(&tx, &project.id, &scope, &id)?;
+            let direct = crate::ticket_feishu::enqueue(&tx, &project.id, &ticket, "stopped",
+                &format!("Stopped: {}", ticket.title),
+                crate::ticket_feishu::Delivery::Stopped(worker.as_ref().map(|worker| worker.generation.as_str())))?;
             tx.commit()?;
-            Ok((cancelled, worker))
+            Ok((cancelled, worker, direct))
         })
         .await?;
     let (terminated, error) = match worker {
@@ -714,6 +718,10 @@ pub(crate) async fn stop_ticket(
     if let Some(error) = error {
         result["status"] = json!("uncertain");
         result["termination_error"] = json!(error);
+    }
+    app.notify.notify_one();
+    if direct {
+        return Ok(result);
     }
     let receipt = result.clone();
     let id = ticket.id.clone();
@@ -1056,7 +1064,9 @@ pub fn validate_outbox(c: &Connection, project: &str, attachment: &Value) -> Res
             "Management notice is held by user takeover"
         );
     }
-    if let Some(ticket) = attachment["ticket_id"].as_str() {
+    if attachment["ticket_delivery"] != true
+        && let Some(ticket) = attachment["ticket_id"].as_str()
+    {
         let channel: String = c.query_row(
             "SELECT channel_id FROM tickets WHERE project_id=? AND id=?",
             params![project, ticket],
@@ -1070,10 +1080,9 @@ pub fn validate_outbox(c: &Connection, project: &str, attachment: &Value) -> Res
         {
             ensure!(
                 attachment["interactive_card"]["body"]["elements"][0]["content"].as_str()
-                    == ticket
-                        .question
-                        .as_deref()
-                        .map(crate::ticket_feishu::card_text),
+                    == ticket.question.as_deref()
+                    || attachment["interactive_card"]["body"]["elements"][0]["content"].as_str()
+                    == ticket.question.as_deref().map(crate::ticket_feishu::card_text),
                 "The ticket's question changed before delivery"
             );
         }
@@ -1195,7 +1204,7 @@ pub(crate) fn worker_report_stamp(status: &str, report: &Value, ticketed: bool) 
 
 /// Durable observations contain receipts, never invented task-completion signals.
 fn observe(c: &Connection, project: &str) -> Result<()> {
-    let rows=c.prepare("SELECT id,status,content,attachment FROM messages WHERE project_id=? AND direction='out' AND status IN ('sent','failed','uncertain') AND json_extract(attachment,'$.manager_effect') IS NULL AND json_extract(attachment,'$.manager_notice') IS NULL AND json_extract(attachment,'$.autonomy_publication_revision') IS NULL AND created_at >= COALESCE((SELECT MIN(created_at) FROM work_events WHERE project_id=? AND source IN ('management','manager_worker')),9223372036854775807) ORDER BY rowid DESC LIMIT 32")?.query_map(params![project,project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let rows=c.prepare("SELECT id,status,content,attachment FROM messages WHERE project_id=? AND direction='out' AND status IN ('sent','failed','uncertain') AND json_extract(attachment,'$.manager_effect') IS NULL AND json_extract(attachment,'$.ticket_delivery') IS NULL AND json_extract(attachment,'$.manager_notice') IS NULL AND json_extract(attachment,'$.autonomy_publication_revision') IS NULL AND created_at >= COALESCE((SELECT MIN(created_at) FROM work_events WHERE project_id=? AND source IN ('management','manager_worker')),9223372036854775807) ORDER BY rowid DESC LIMIT 32")?.query_map(params![project,project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, status, content, raw) in rows {
         let a: Value = serde_json::from_str(&raw)?;
         let anchor = a["resolved_reply_to_message_id"].as_str().or_else(|| a["reply_to_message_id"].as_str());
@@ -1222,7 +1231,7 @@ fn observe(c: &Connection, project: &str) -> Result<()> {
         )?;
     }
     let intents=c.prepare(&format!("SELECT e.id,e.error,json_extract(e.payload,'$.origin_event_id'),json_extract(e.payload,'$.ticket_id')
-        FROM work_events e WHERE e.project_id=? AND e.source IN ('management','manager_worker') AND ({FAILED_BEFORE_SUBMISSION})
+        FROM work_events e WHERE e.project_id=? AND e.source IN ('management','manager_worker') AND ({FAILED_BEFORE_SUBMISSION}) AND COALESCE(json_extract(e.payload,'$.ticket_delivery'),0)=0
         ORDER BY e.rowid DESC LIMIT 32"))?.query_map([project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, error, origin, ticket) in intents {
         observation(
@@ -1235,7 +1244,7 @@ fn observe(c: &Connection, project: &str) -> Result<()> {
             &json!({"kind":"worker_intent","event_id":id,"ticket_id":ticket,"status":"definitely_not_submitted","error":error}),
         )?;
     }
-    let runs=c.prepare("SELECT r.id,r.status,r.error,json_extract(e.payload,'$.origin_event_id'),r.event_id,r.generation,json_extract(e.payload,'$.worker_result'),r.ticket_id FROM work_runs r JOIN work_events e ON e.id=r.event_id WHERE r.project_id=? AND e.source IN ('management','manager_worker') AND r.status IN ('settled','completed','uncertain','failed','interrupted') ORDER BY r.rowid DESC LIMIT 32")?.query_map([project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let runs=c.prepare("SELECT r.id,r.status,r.error,json_extract(e.payload,'$.origin_event_id'),r.event_id,r.generation,json_extract(e.payload,'$.worker_result'),r.ticket_id FROM work_runs r JOIN work_events e ON e.id=r.event_id WHERE r.project_id=? AND e.source IN ('management','manager_worker') AND r.status IN ('settled','completed','uncertain','failed','interrupted') AND COALESCE(json_extract(e.payload,'$.worker_result.ticket_delivery'),0)=0 ORDER BY r.rowid DESC LIMIT 32")?.query_map([project],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,String>(4)?,r.get::<_,String>(5)?,r.get::<_,Option<String>>(6)?,r.get::<_,Option<String>>(7)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, status, error, origin, event, generation, result, ticket) in runs {
         let result: Value = result.as_deref().and_then(|raw| serde_json::from_str::<Value>(raw).ok())
             .filter(|result| result["run_id"] == id).unwrap_or(Value::Null);
