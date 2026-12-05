@@ -550,6 +550,18 @@ mod tests {
         worker_task::collect(&app, &cfg, &worker, None).await?;
         let pending = app.db.pending("out").await?;
         assert_eq!(pending.len(), 4);
+        app.db.pause(&project.id, true).await?;
+        assert!(app.db.pending("out").await?.is_empty());
+        app.send_out(&pending[2].id).await?;
+        assert_eq!(app.db.message(&pending[2].id).await?.status, "pending");
+        app.db.pause(&project.id, false).await?;
+        app.db
+            .sync(|c| work::set_takeover(c, &project.id, "worker", true, db::now()))?;
+        assert!(app.db.pending("out").await?.is_empty());
+        app.send_out(&pending[2].id).await?;
+        assert_eq!(app.db.message(&pending[2].id).await?.status, "pending");
+        app.db
+            .sync(|c| work::set_takeover(c, &project.id, "worker", false, db::now()))?;
         // A restart or direct send request can encounter the file before the card.
         app.send_out(&pending[3].id).await?;
         assert_eq!(app.db.message(&pending[3].id).await?.status, "pending");

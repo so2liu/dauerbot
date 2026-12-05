@@ -1010,6 +1010,44 @@ mod tests {
         assert_eq!(accepted[0].attachment["reply_to_message_id"], "om_follow");
         app.send_out(&accepted[0].id).await?;
         assert_eq!(app.db.message(&accepted[0].id).await?.status, "sent");
+        app.db.sync(|c| {
+            let event = work::event(c, &project.id, queued["event_id"].as_str().unwrap())?;
+            c.execute("INSERT INTO manager_workers(generation,project_id,agent,state,execution,created_at)
+                      VALUES('unverified-worker',?,'custom','ready',?,?)",
+                      params![project.id,json!({"terminal_id":"fixture"}).to_string(),db::now()])?;
+            tickets::working(c, new, "unverified-worker", db::now())?;
+            c.execute(
+                "INSERT INTO work_runs(id,project_id,task_id,event_id,generation,status,ticket_id,started_at,updated_at)
+                 VALUES('unverified-run',?,?,?,'unverified-worker','submitted',?,?,?)",
+                params![project.id,event.task_id,event.id,new,db::now(),db::now()],
+            )?;
+            Ok(())
+        })?;
+        for _ in 0..2 {
+            let stop = invoke("stop_ticket", json!({"ticket_id":new})).await?;
+            assert_eq!(stop["status"], "uncertain");
+        }
+        app.db.pause(&project.id, true).await?;
+        let uncertain = app.db.pending("out").await?;
+        assert_eq!(uncertain.len(), 1);
+        assert!(
+            uncertain[0]
+                .content
+                .contains("could not verify the worker exited")
+        );
+        assert_eq!(uncertain[0].attachment["reply_to_message_id"], "om_follow");
+        app.send_out(&uncertain[0].id).await?;
+        assert_eq!(app.db.message(&uncertain[0].id).await?.status, "sent");
+        app.db
+            .sync(|c| crate::manager_workers::closed(c, "unverified-worker"))?;
+        let stopped = app.db.pending("out").await?;
+        assert_eq!(stopped.len(), 1);
+        assert_eq!(
+            stopped[0].attachment["interactive_card"]["header"]["template"],
+            "grey"
+        );
+        app.send_out(&stopped[0].id).await?;
+        assert_eq!(app.db.message(&stopped[0].id).await?.status, "sent");
         server.abort();
         Ok(())
     }

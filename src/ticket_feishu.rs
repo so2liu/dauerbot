@@ -113,6 +113,7 @@ pub(crate) enum Delivery<'a> {
         files: &'a [PathBuf],
     },
     Stopped(Option<&'a str>),
+    StopUncertain(&'a str),
 }
 
 /// Queue the card and its attachments in the transaction that records the ticket change.
@@ -176,7 +177,9 @@ pub(crate) fn enqueue(
     let purpose = match delivery {
         Delivery::Accepted | Delivery::FollowUp(_) => Purpose::Ack,
         Delivery::Question => Purpose::Attention,
-        Delivery::Result { .. } | Delivery::Stopped(_) => Purpose::Result,
+        Delivery::Result { .. } | Delivery::Stopped(_) | Delivery::StopUncertain(_) => {
+            Purpose::Result
+        }
     };
     let (report, files) = match delivery {
         Delivery::Result { report, files } => (Some(report), files),
@@ -185,14 +188,20 @@ pub(crate) fn enqueue(
     let base = json!({
         "to":chat,"reply_to_message_id":anchor,"ticket_id":ticket.id,"purpose":purpose,
         "ticket_delivery":true,"ticket_origin":anchor_event.id,
-        "ticket_stopped":matches!(delivery, Delivery::Stopped(_)),
+        "ticket_stopped":matches!(delivery, Delivery::Stopped(_) | Delivery::StopUncertain(_)),
     });
     let mut attachment = base.clone();
-    if !matches!(delivery, Delivery::FollowUp(_)) {
-        attachment["interactive_card"] = card(c, ticket, purpose, text, report)?;
-    }
-    if let Delivery::Stopped(Some(generation)) = delivery {
-        attachment["ticket_stop_generation"] = json!(generation);
+    match delivery {
+        Delivery::FollowUp(_) => {}
+        Delivery::StopUncertain(generation) => {
+            attachment["ticket_stop_uncertain_generation"] = json!(generation);
+        }
+        _ => {
+            attachment["interactive_card"] = card(c, ticket, purpose, text, report)?;
+            if let Delivery::Stopped(Some(generation)) = delivery {
+                attachment["ticket_stop_generation"] = json!(generation);
+            }
+        }
     }
     let card_id = db::enqueue_out_request(c, project, app, &key, text, attachment)?;
     for (index, path) in files.iter().enumerate() {
@@ -221,12 +230,25 @@ pub(crate) fn admit(c: &Connection, project: &str, attachment: &Value) -> Result
         (ticket.state == "stopped") == (attachment["ticket_stopped"] == true),
         "Ticket delivery was superseded by stop"
     );
-    if let Some(generation) = attachment["ticket_stop_generation"].as_str()
-        && c.query_row(
+    if ticket.state == "stopped" {
+        let stopping = |generation: &str| {
+            c.query_row(
             "SELECT EXISTS(SELECT 1 FROM manager_workers WHERE project_id=? AND generation=? AND state='stopping')",
             params![project,generation], |row| row.get::<_, bool>(0),
-        )?
-    {
+        )
+        };
+        if let Some(generation) = attachment["ticket_stop_generation"].as_str()
+            && stopping(generation)?
+        {
+            return Ok(false);
+        }
+        if let Some(generation) = attachment["ticket_stop_uncertain_generation"].as_str() {
+            ensure!(
+                stopping(generation)?,
+                "The stop receipt was superseded by verified termination"
+            );
+        }
+    } else if db::project_by_key(c, project)?.paused || work::has_project_takeover(c, project)? {
         return Ok(false);
     }
     if let Some(card) = attachment["ticket_card_id"].as_str() {
@@ -283,7 +305,11 @@ fn authorize(c: &Connection, binding: &Binding, event: &CardActionTrigger) -> Re
     let allowed: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages card JOIN project_bots b ON b.project_id=card.project_id
          JOIN work_events e ON e.id=?5 AND e.project_id=b.project_id
-         JOIN messages origin ON origin.id=e.message_id AND origin.direction='in'
+         LEFT JOIN messages origin ON origin.id=e.message_id AND origin.direction='in'
+         LEFT JOIN proposals approved ON approved.execution_event_id=e.id AND approved.project_id=e.project_id
+            AND approved.status='approved'
+         LEFT JOIN autonomy_settings settings ON settings.project_id=e.project_id
+            AND settings.app_id=?2 AND settings.chat_id=?3
          WHERE b.project_id=?1 AND b.app_id=?2 AND card.direction='out' AND card.status='sent'
            AND json_extract(card.attachment,'$.bot_app_id')=?2
            AND json_extract(card.attachment,'$.sent_chat_id')=?3
@@ -292,9 +318,13 @@ fn authorize(c: &Connection, binding: &Binding, event: &CardActionTrigger) -> Re
            AND json_extract(card.attachment,'$.purpose') IN ('ack','attention')
            AND json_extract(card.attachment,'$.interactive_card.body.elements[2].behaviors[0].value.action')=?8
            AND json_extract(card.attachment,'$.interactive_card.body.elements[2].behaviors[0].value.ticket_id')=?6
-           AND json_extract(origin.attachment,'$.bot_app_id')=?2
-           AND json_extract(origin.attachment,'$.source.chat_id')=?3
-           AND json_extract(origin.attachment,'$.source.sender.open_id')=?7)",
+           AND ((e.source='feishu' AND json_extract(origin.attachment,'$.bot_app_id')=?2
+                 AND json_extract(origin.attachment,'$.source.chat_id')=?3
+                 AND json_extract(origin.attachment,'$.source.sender.open_id')=?7)
+              OR (e.source='autonomy' AND json_extract(e.payload,'$.app_id')=?2
+                 AND json_extract(e.payload,'$.to')=?3
+                 AND (approved.decided_by=?7 OR
+                      (approved.decided_by='local-admin' AND settings.owner_open_id=?7)))))",
         params![binding.project_id,binding.app_id,context.open_chat_id,context.open_message_id,
             ticket.origin_event_id,ticket_id,operator.open_id,STOP_ACTION], |r| r.get(0),
     )?;

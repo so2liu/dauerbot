@@ -706,8 +706,8 @@ pub(crate) async fn stop_ticket(
             Ok((cancelled, worker, direct))
         })
         .await?;
-    let (terminated, error) = match worker {
-        Some(worker) => match crate::manager_workers::terminate_ticket_worker(app, &worker).await {
+    let (terminated, error) = match worker.as_ref() {
+        Some(worker) => match crate::manager_workers::terminate_ticket_worker(app, worker).await {
             Ok(terminated) => (terminated, None),
             Err(error) => (false, Some(crate::worker_task::diagnostic(&error))),
         },
@@ -715,12 +715,24 @@ pub(crate) async fn stop_ticket(
     };
     let mut result = json!({"ticket_id":ticket.id,"state":"stopped","cancelled_runs":cancelled_runs,
         "terminated_execution":terminated});
-    if let Some(error) = error {
+    if let Some(error) = &error {
         result["status"] = json!("uncertain");
         result["termination_error"] = json!(error);
     }
-    app.notify.notify_one();
     if direct {
+        if let (Some(worker), Some(error)) = (worker, error) {
+            let id = ticket.id.clone();
+            app.db.call(move |c| {
+                let tx = c.unchecked_transaction()?;
+                let ticket = tickets::by_project(&tx, &worker.id, &id)?;
+                let text = format!("**Stop unconfirmed · {}**\nThe ticket is closed to new work. Dauerbot could not verify the worker exited. {error}", ticket.title);
+                crate::ticket_feishu::enqueue(&tx, &worker.id, &ticket, "stop-uncertain", &text,
+                    crate::ticket_feishu::Delivery::StopUncertain(&worker.generation))?;
+                tx.commit()?;
+                Ok(())
+            }).await?;
+        }
+        app.notify.notify_one();
         return Ok(result);
     }
     let receipt = result.clone();

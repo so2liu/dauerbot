@@ -17,7 +17,7 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from smoke import FIXTURE, Handler, wait_for
+from smoke import FIXTURE, Handler, message, wait_for
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -115,7 +115,12 @@ def main():
         return p["id"], workspace
 
     def inject(key, body):
-        return api(f"/projects/{key}/messages", {"content": body})
+        source = "om_" + body.replace("-", "_")
+        wait_for(lambda: "cli_fixture" in FIXTURE.connection_bots.values(), "private bot not connected")
+        FIXTURE.emit(message(source, body, chat_type="p2p"))
+        return wait_for(lambda: next((m for m in api(f"/projects/{key}")["messages"]
+                                     if m["direction"] == "in" and m["source_id"] == source), None),
+                        f"private bot did not ingest {body}")
 
     def received(workspace):
         path = workspace / "received.jsonl"
@@ -182,6 +187,19 @@ def main():
         assert pane_identities(unrelated) == unrelated_before
         assert not any(r["body"] == "queued-through-upgrade" for r in received(workspace))
         checks.append("Actual signed published 0.4.7 stdio MCP PID and private native Agent fixture, generation, credentials and immutable companion survive service replacement without stop/resume")
+        # The published daemon did not persist the registration bit. Replay
+        # the same authenticated registration against the new daemon without
+        # restarting the old MCP or changing its credentials.
+        legacy = json.loads(credential_bytes)
+        registration = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/projects/{key}/register",
+            data=json.dumps({"generation": legacy["generation"],
+                             "terminal": original["execution"]["pane_id"]}).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer " + legacy["token"],
+                     "x-hfb-generation": legacy["generation"]},
+        )
+        with urllib.request.urlopen(registration, timeout=10) as response:
+            assert json.load(response)["mcp_contract"] == 1
         api(f"/projects/{key}/pause", {"paused": False})
         wait_for(lambda: any("queued-through-upgrade" in m["content"] for m in FIXTURE.messages), "queued steer did not resume")
         inject(key, "contract-exercise-after")
