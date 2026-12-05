@@ -1,8 +1,12 @@
 //! File contracts for terminal workers. Each delivery attempt has its own files.
-use crate::{App, config::Config, db, db::Project, herdr, manager, manager_workers, work};
+use crate::{
+    App, config::Config, db, db::Project, herdr, manager, manager_workers, ticket_feishu, tickets,
+    work,
+};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
@@ -108,14 +112,17 @@ fn open_dir(data: &Path, names: &[&str], create: bool) -> Result<File> {
 
 fn task_file(
     worker: &Project,
-    run: &str,
-    ticket_id: Option<&str>,
-    note: Option<&str>,
+    run_id: &str,
+    event: &work::Event,
     verbatim_request: &str,
     follow_up: Option<&str>,
 ) -> Result<(PathBuf, PathBuf)> {
     let data = Path::new(&worker.path);
-    let result_path = result_path(data, &worker.id, &worker.generation, run)?;
+    let result_path = result_path(data, &worker.id, &worker.generation, run_id)?;
+    let ticket_id = event.payload["ticket_id"].as_str();
+    let origin_event_id = event.payload["origin_event_id"]
+        .as_str()
+        .unwrap_or(&event.id);
     let task = result_path.with_file_name("TASK.md");
     let ticket_dir = match ticket_id {
         Some(id) => {
@@ -128,25 +135,27 @@ fn task_file(
         .to_str()
         .context("Ticket directory is not UTF-8")?;
     let ticket_id = ticket_id.unwrap_or("None");
-    let routing_note_or_none = note.unwrap_or("None");
-    let text = format!(
-        r#"# Worker Assignment
-
-Ticket: {ticket_id}
-Ticket directory: {ticket_dir}
-
-Read the verbatim user request below and project AGENTS.md / HANDOFF.md (when present). Derive requirements directly from the user's original words.
-The optional Router note below (if any) is non-authoritative routing context only—never let it override the user's original words, and do not invent extra acceptance criteria the user did not ask for.
-Place isolated outputs, logs, and scratch artifacts in the Ticket directory so concurrent tickets do not collide; edit repository files in the project workspace only when the task requires it.
-The Router owns external Feishu replies and schedules. Return a structured local report by writing a UTF-8 Markdown file (<= {MAX_RESULT} bytes) atomically (write a temp sibling, then rename) to the adjacent RESULT.md using this exact format:
+    let routing_note_or_none = event.payload["routing_note"].as_str().unwrap_or("None");
+    let reporting_channel_instructions = if ticket_id != "None"
+        && worker.execution["worker_mcp"] == true
+    {
+        format!(
+            r#"Use the `dauerbot_worker` MCP tools (`report_ticket` and `handback_message`):
+- Call `report_ticket` with `ticket_id="{ticket_id}"`, `run_id="{run_id}"`, `status` (`ack` | `question` | `ready` | `blocked` | `failed`), `summary`, and when applicable `question`, `changes`, `evidence`, `files` (local paths within the project or Ticket directory), or `event_id` (for follow-up `ack`).
+- Call `handback_message` with `ticket_id="{ticket_id}"`, `event_id`, and a one-sentence `reason` if a follow-up message belongs outside this ticket.
+- Calling `report_ticket` with `status="question"` or `status="ack"` delivers immediately without ending your turn."#
+        )
+    } else {
+        format!(
+            r#"Write a UTF-8 Markdown file (<= {MAX_RESULT} bytes) atomically (write a temp sibling, then rename) to the adjacent RESULT.md using this exact format:
 
 Status: ready | blocked | failed | human_action | handback
 
 ## Summary
-Concise outcome and user-visible result (or exact blocker/failure cause).
+Concise outcome and user-visible result in the user's language (or exact blocker/failure cause).
 
 ## Question
-Required only when Status is human_action (otherwise write None). Ask one concrete question that requires the user's decision.
+Required only when Status is human_action (otherwise write None). Ask one concrete question requiring the user's decision.
 
 ## Handback
 Required only when Status is handback (otherwise write None). Include `Event: <event_id>` and one sentence explaining why that message belongs outside this ticket.
@@ -157,11 +166,33 @@ Changed files or artifacts, or None
 ## Evidence
 Verification commands, observed results, or artifact paths (never include secrets or credentials)
 
+## Files
+Optional newline-separated local file paths to send with the result card, or None"#
+        )
+    };
+    let text = format!(
+        r#"# Worker Assignment
+
+Ticket: {ticket_id}
+Run: {run_id}
+Origin event: {origin_event_id}
+Ticket directory: {ticket_dir}
+
+Read the verbatim user request below and project AGENTS.md / HANDOFF.md (when present). Derive requirements directly from the user's original words.
+The optional Router note below (if any) is non-authoritative routing context only—never let it override the user's original words, and do not invent extra acceptance criteria the user did not ask for.
+Place isolated outputs, logs, and scratch artifacts in the Ticket directory so concurrent tickets do not collide; edit repository files in the project workspace only when the task requires it.
+
+## How to Report to the User
+The host delivers your report directly to the user as a Feishu card (with optional file attachments) without Orchestrator rewriting. Write `summary` and `question` directly in the user's language: concise, honest, conclusion first, with concrete verification facts.
+
+{reporting_channel_instructions}
+
 Status rules:
-- `ready`: work is complete and verified; never mark an unfinished draft or unverified fix as `ready`.
-- `human_action`: a genuine decision or missing authorization from the user is required; ask one concrete question.
-- `handback`: a follow-up message delivered to this ticket is unrelated or requests separate work outside this ticket's scope.
-- `blocked` / `failed`: execution cannot proceed; report the concrete error and what was checked.
+- `ack`: optional brief confirmation before substantial work on a follow-up request (at most once per follow-up event).
+- `question`: ask one concrete question when a genuine decision or missing authorization is required from the user; you may continue already-authorized work or wait for the user's reply in this topic.
+- `ready`: work is complete and verified; attach deliverable local file paths in `files` when the user should receive files directly. Never mark an unfinished draft or unverified fix as `ready`.
+- `blocked` / `failed`: execution cannot proceed; state the exact blocker or error and what was checked.
+- handback: if a follow-up message delivered to this ticket is unrelated or requests separate work outside this ticket's scope, do not execute it—hand it back with its `event_id` and a one-sentence reason.
 
 ## Routing Note (non-authoritative)
 {routing_note_or_none}
@@ -170,7 +201,7 @@ Status rules:
 {verbatim_request}
 "#
     );
-    let dir = open_task_dir(data, &worker.id, &worker.generation, run, true)?;
+    let dir = open_task_dir(data, &worker.id, &worker.generation, run_id, true)?;
     let input = if let Some(event) = follow_up {
         component(event)?;
         // The next run retains the complete contract alongside the follow-up.
@@ -236,15 +267,8 @@ async fn prepare_assignment(
             ));
         }
     }
-    let (task, result) = task_file(
-        worker,
-        run,
-        ticket,
-        event.payload["routing_note"].as_str(),
-        &request,
-        follow_up,
-    )
-    .context("Writing the worker assignment")?;
+    let (task, result) = task_file(worker, run, event, &request, follow_up)
+        .context("Writing the worker assignment")?;
     Ok((task, result, follow_up.map(str::to_owned)))
 }
 
@@ -259,36 +283,47 @@ pub(crate) async fn fixture_assignment(
         .0)
 }
 
-fn follow_up_prompt(followup_path: &Path, result_path: &Path, event_id: &str) -> Result<String> {
-    let followup_path = followup_path
-        .to_str()
-        .context("Worker follow-up path is not UTF-8")?;
-    let result_path = result_path
-        .to_str()
-        .context("Worker result path is not UTF-8")?;
-    ensure!(
-        !followup_path.chars().any(char::is_control),
-        "Worker path contains control characters"
-    );
-    let followup_path = json!(followup_path);
-    let result_path = json!(result_path);
-    Ok(format!(
-        "New follow-up message from the user on this ticket's thread is saved at {followup_path}. Read it verbatim. If it belongs to this ticket, follow it directly and update {result_path} when done. If it is outside this ticket's scope or requests a separate task, do not execute it—write Status: handback in {result_path} with `Event: {event_id}` and a one-sentence reason under `## Handback`."
-    ))
+fn follow_up_prompt(
+    followup_path: &Path,
+    result_path: &Path,
+    event_id: &str,
+    ticket_id: &str,
+    worker_mcp: bool,
+) -> Result<String> {
+    let followup_path = prompt_path(followup_path)?;
+    Ok(if worker_mcp {
+        format!(
+            r#"New follow-up message (event_id={event_id}) from the user on this ticket's thread is saved at {followup_path}. Read it verbatim. If it belongs to this ticket, optionally call report_ticket(status="ack", event_id="{event_id}", ...) once before substantial work, carry it out, and call report_ticket(status="ready"|"question"|"blocked"|"failed", ...) when reporting back. If it is outside this ticket's scope or requests a separate task, do not execute it—call handback_message(ticket_id="{ticket_id}", event_id="{event_id}", reason="...")."#
+        )
+    } else {
+        let result_path = prompt_path(result_path)?;
+        format!(
+            r#"New follow-up message (event_id={event_id}) from the user on this ticket's thread is saved at {followup_path}. Read it verbatim. If it belongs to this ticket, follow it directly and update {result_path} when done. If it is outside this ticket's scope or requests a separate task, do not execute it—write Status: handback in {result_path} with `Event: {event_id}` and a one-sentence reason under `## Handback`."#
+        )
+    })
 }
 
-fn prompt(task: &Path, result: &Path) -> Result<String> {
-    let task = task.to_str().context("Worker task path is not UTF-8")?;
-    let result = result.to_str().context("Worker result path is not UTF-8")?;
+fn prompt_path(path: &Path) -> Result<Value> {
+    let path = path.to_str().context("Worker path is not UTF-8")?;
     ensure!(
-        !task.chars().any(char::is_control),
+        !path.chars().any(char::is_control),
         "Worker path contains control characters"
     );
-    Ok(format!(
-        "Read {} and carry out the assignment. Save the complete result as {} using the format in TASK.md.",
-        json!(task),
-        json!(result)
-    ))
+    Ok(json!(path))
+}
+
+fn prompt(task: &Path, result: &Path, worker_mcp: bool) -> Result<String> {
+    let task = prompt_path(task)?;
+    if worker_mcp {
+        Ok(format!(
+            "Read {task} and carry out the assignment. Report using the tools described in TASK.md."
+        ))
+    } else {
+        let result = prompt_path(result)?;
+        Ok(format!(
+            "Read {task} and carry out the assignment. Save the complete result as {result} using the format in TASK.md."
+        ))
+    }
 }
 
 fn visible_blocker(screen: &str) -> bool {
@@ -396,7 +431,7 @@ impl std::error::Error for ProviderFailure {}
 async fn terminal_screen(cfg: &Config, worker: &Project) -> Result<(String, Value)> {
     let raw = herdr::screen(cfg, worker, 16).await?;
     let observed = herdr::observe(cfg, worker).await?;
-    manager_workers::check_plain_target(worker, &observed)?;
+    manager_workers::check_plain_identity(worker, &observed)?;
     Ok((raw, observed))
 }
 
@@ -415,14 +450,23 @@ pub(crate) async fn dispatch(
             .await
             .context("Reading the worker assignment")?;
         let (task, result, follow_up) = prepare_assignment(app, worker, &run.id, &event).await?;
+        let worker_mcp = run.ticket_id.is_some() && worker.execution["worker_mcp"] == true;
         let text = match follow_up.as_deref() {
-            Some(event) => follow_up_prompt(&task, &result, event),
-            None => prompt(&task, &result),
+            Some(event) => follow_up_prompt(
+                &task,
+                &result,
+                event,
+                run.ticket_id
+                    .as_deref()
+                    .context("Missing follow-up ticket")?,
+                worker_mcp,
+            ),
+            None => prompt(&task, &result, worker_mcp),
         }
         .context("Preparing terminal input")?;
         let observed = tokio::time::timeout(TERMINAL_TIMEOUT, async {
             let record = herdr::observe(cfg, worker).await?;
-            manager_workers::check_plain_target(worker, &record)?;
+            manager_workers::check_plain_identity(worker, &record)?;
             let (screen, record) = terminal_screen(cfg, worker).await?;
             if record["status"]["state"] == "error"
                 && let Some(reason) = fatal_provider_error(&worker.agent, &screen, true)
@@ -485,6 +529,18 @@ pub(crate) async fn dispatch(
             if status == "submitted" {
                 work::submission_sequence(c, &id, seq)?;
             }
+            if fatal {
+                let run = work::run(c, &worker.id, &id)?;
+                let event = work::event(c, &worker.id, &run.event_id)?;
+                record_report(
+                    c,
+                    event,
+                    &run,
+                    json!({"status":"reported","reported_status":"failed",
+                    "summary":reason,"run_id":run.id,"semantic_task_success":"unconfirmed"}),
+                    &[],
+                )?;
+            }
             work::delivery(c, &id, status, &reason, db::now())?;
             if fatal {
                 manager_workers::fail(c, &worker.id, &worker.generation, &reason)?;
@@ -515,7 +571,14 @@ fn parse_result(text: &str) -> Option<Value> {
         _ => return None,
     };
     let (summary, tail) = rest.split_once("## Changes\n")?;
-    let (changes, evidence) = tail.split_once("## Evidence\n")?;
+    let (changes, tail) = tail.split_once("## Evidence\n")?;
+    let (evidence, files) = tail.split_once("\n## Files\n").unwrap_or((tail, ""));
+    let files = files
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.eq_ignore_ascii_case("none"))
+        .take(crate::worker_reporting::MAX_FILES)
+        .collect::<Vec<_>>();
     let (summary, handback) = summary.split_once("## Handback\n").unwrap_or((summary, ""));
     let (summary, question) = summary.split_once("## Question\n").unwrap_or((summary, ""));
     let (summary, changes, evidence) = (summary.trim(), changes.trim(), evidence.trim());
@@ -523,14 +586,17 @@ fn parse_result(text: &str) -> Option<Value> {
         return None;
     }
     let clean = |text: &str| crate::manager_context::clean(text.trim()).0;
-    let mut result = json!({"status":"reported","reported_status":status,"summary":clean(summary),
-        "changes":clean(changes),"evidence":clean(evidence)});
+    let mut result = json!({"status":"reported","reported_status":status,"summary":summary,
+        "changes":clean(changes),"evidence":clean(evidence),"files":files});
     if status == "human_action" {
         let question = question.trim();
-        if question.is_empty() || question.eq_ignore_ascii_case("none") {
+        if question.is_empty()
+            || question.eq_ignore_ascii_case("none")
+            || question.chars().count() > 1000
+        {
             return None;
         }
-        result["question"] = json!(clean(question));
+        result["question"] = json!(question);
     }
     if status == "handback" {
         let mut lines = handback.trim().lines();
@@ -575,6 +641,8 @@ struct Candidate {
     updated_at: i64,
     seq: Option<i64>,
     report_status: Option<String>,
+    mcp_question: bool,
+    pending_follow_up: bool,
     ticketed: bool,
     row: i64,
 }
@@ -593,14 +661,20 @@ fn pending_results(c: &Connection, worker: &Project) -> Result<Vec<Candidate>> {
     let mut statement = c.prepare(
         "SELECT r.id,r.event_id,r.status,r.updated_at,r.native_seq,
                 CASE WHEN json_extract(e.payload,'$.worker_result.run_id')=r.id
-                    THEN json_extract(e.payload,'$.worker_result.status') END, r.rowid, r.ticket_id IS NOT NULL FROM work_runs r
+                    THEN json_extract(e.payload,'$.worker_result.status') END, r.rowid, r.ticket_id IS NOT NULL,
+                COALESCE(json_extract(e.payload,'$.worker_result.via_mcp'),0)=1
+                    AND json_extract(e.payload,'$.worker_result.reported_status')='human_action',
+                EXISTS(SELECT 1 FROM work_events next WHERE next.project_id=r.project_id AND next.source='manager_worker'
+                    AND next.status='worker_waiting' AND json_extract(next.payload,'$.ticket_id')=r.ticket_id
+                    AND json_extract(next.payload,'$.direct_follow_up')=1) FROM work_runs r
          JOIN work_events e ON e.id=r.event_id
          WHERE r.project_id=? AND r.generation=? AND r.rowid>? AND e.source='manager_worker'
            AND r.status IN ('submitted','running','settled','failed','uncertain')
            AND (json_extract(e.payload,'$.worker_result.run_id') IS NOT r.id
                 OR json_extract(e.payload,'$.worker_result.status')='result_missing'
                 OR (json_extract(e.payload,'$.worker_result.reported_status')='human_action'
-                    AND (r.status IN ('submitted','running') OR (r.ticket_id IS NOT NULL AND NOT EXISTS(
+                    AND (r.status IN ('submitted','running') OR (COALESCE(json_extract(e.payload,'$.worker_result.via_mcp'),0)=0
+                        AND r.ticket_id IS NOT NULL AND NOT EXISTS(
                         SELECT 1 FROM work_runs newer WHERE newer.ticket_id=r.ticket_id AND newer.rowid>r.rowid)))))
            AND NOT EXISTS(SELECT 1 FROM work_runs newer WHERE newer.event_id=e.id AND newer.rowid>r.rowid)
          ORDER BY r.rowid LIMIT 12",
@@ -617,6 +691,8 @@ fn pending_results(c: &Connection, worker: &Project) -> Result<Vec<Candidate>> {
                     report_status: r.get(5)?,
                     row: r.get(6)?,
                     ticketed: r.get(7)?,
+                    mcp_question: r.get(8)?,
+                    pending_follow_up: r.get(9)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
@@ -661,7 +737,7 @@ pub(crate) async fn collect(
     observed: Option<&Value>,
 ) -> Result<()> {
     let observed =
-        observed.filter(|record| manager_workers::check_plain_target(worker, record).is_ok());
+        observed.filter(|record| manager_workers::check_plain_identity(worker, record).is_ok());
     let worker_copy = worker.clone();
     let candidates = app
         .db
@@ -704,9 +780,19 @@ pub(crate) async fn collect(
         {
             continue;
         }
+        // A mid-turn question is not evidence of completion. A plain CLI with
+        // no native status hooks can accept a subsequent user reply when it
+        // next accepts input, using the same file-contract readiness check.
         let released = now - candidate.updated_at >= 2_000
-            && can_release(observed, candidate.seq, report.is_some());
-        let timed_out = awaiting && !released && now - candidate.updated_at >= RESULT_WAIT_MS;
+            && can_release(
+                observed,
+                candidate.seq,
+                report.is_some() || (candidate.mcp_question && candidate.pending_follow_up),
+            );
+        let timed_out = awaiting
+            && !released
+            && !candidate.mcp_question
+            && now - candidate.updated_at >= RESULT_WAIT_MS;
         let question = report
             .as_ref()
             .is_some_and(|r| r["reported_status"] == "human_action");
@@ -716,6 +802,7 @@ pub(crate) async fn collect(
         if report.is_none() && candidate.status == "settled" && now - candidate.updated_at < 2_000 {
             continue;
         }
+        let retain_question = candidate.mcp_question && report.is_none() && fatal.is_none();
         let mut result = match (report, &fatal) {
             (Some(report), _) => report,
             (_, Some(reason)) => {
@@ -739,6 +826,13 @@ pub(crate) async fn collect(
             result["terminal_excerpt"] = json!(screen.chars().take(1500).collect::<String>());
         }
         result["semantic_task_success"] = json!("unconfirmed");
+        let paths = result["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|file| ticket_feishu::ticket_file(worker, Path::new(file)).ok())
+            .collect::<Vec<_>>();
         let project = worker.id.clone();
         let generation = worker.generation.clone();
         app.db.call(move |c| {
@@ -766,7 +860,9 @@ pub(crate) async fn collect(
                 tx.execute("UPDATE work_events SET status='delivered',updated_at=? WHERE id=? AND status='submitted'",
                     params![now,event.id])?;
             }
-            record_report(&tx, event, &run, result)?;
+            if !retain_question {
+                record_report(&tx, event, &run, result, &paths)?;
+            }
             tx.commit()?;
             if let Some(reason) = &fatal {
                 manager_workers::fail(c, &project, &generation, reason)?;
@@ -777,18 +873,50 @@ pub(crate) async fn collect(
     Ok(())
 }
 
-fn record_report(
+pub(crate) fn settle_reported(
+    c: &Connection,
+    run: &work::Run,
+    status: &str,
+    summary: &str,
+) -> Result<()> {
+    let now = db::now();
+    // A submitted result settles the task but does not prove the CLI turn ended.
+    c.execute(
+        "UPDATE work_runs SET status='settled',outcome=?,summary=?,error='',finished_at=NULL,updated_at=? WHERE id=?",
+        params![status,summary,now,run.id],
+    )?;
+    c.execute(
+        "UPDATE work_events SET status='delivered',error='',updated_at=? WHERE id=?",
+        params![now, run.event_id],
+    )?;
+    c.execute(
+        "UPDATE work_tasks SET status=?,updated_at=? WHERE id=?",
+        params![
+            if status == "failed" {
+                "failed"
+            } else {
+                "completed"
+            },
+            now,
+            run.task_id
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn record_report(
     c: &Connection,
     event: work::Event,
     run: &work::Run,
     mut result: Value,
+    files: &[PathBuf],
 ) -> Result<()> {
-    let latest = c.query_row(
+    let latest: String = c.query_row(
         "SELECT id FROM work_runs WHERE event_id=? ORDER BY rowid DESC LIMIT 1",
         [&event.id],
-        |r| r.get::<_, String>(0),
+        |r| r.get(0),
     )?;
-    if latest != run.id {
+    if latest != run.id || run.status == "cancelled" {
         return Ok(());
     }
     let previous = &event.payload["worker_result"];
@@ -803,32 +931,30 @@ fn record_report(
                 "question",
                 "handback_event",
                 "handback_reason",
+                "files",
             ]
             .iter()
             .all(|field| previous[*field] == result[*field]))
     {
         return Ok(());
     }
-    if let Some(ticket) = &run.ticket_id {
+    let mut direct = false;
+    if let Some(id) = &run.ticket_id {
         let latest_ticket_run: String = c.query_row(
             "SELECT id FROM work_runs WHERE ticket_id=? ORDER BY rowid DESC LIMIT 1",
-            [ticket],
+            [id],
             |r| r.get(0),
         )?;
         if latest_ticket_run == run.id {
             let status = result["reported_status"].as_str().unwrap_or_default();
             match status {
-                "ready" => crate::tickets::report(c, ticket, "ready", None, None)?,
+                "ready" => tickets::report(c, id, "ready", None, None)?,
                 "blocked" | "failed" => {
-                    crate::tickets::report(c, ticket, status, None, result["summary"].as_str())?
+                    tickets::report(c, id, status, None, result["summary"].as_str())?;
                 }
-                "human_action" => crate::tickets::report(
-                    c,
-                    ticket,
-                    "waiting_human",
-                    result["question"].as_str(),
-                    None,
-                )?,
+                "human_action" => {
+                    tickets::report(c, id, "waiting_human", result["question"].as_str(), None)?;
+                }
                 "handback" => {
                     let event_id = result["handback_event"]
                         .as_str()
@@ -837,28 +963,69 @@ fn record_report(
                         .as_str()
                         .context("Missing handback reason")?;
                     if manager::handback(c, &event, event_id, reason)? {
-                        crate::tickets::report(c, ticket, "idle", None, None)?;
+                        tickets::report(c, id, "idle", None, None)?;
+                        // The returned user input is the sole wake for a successful handback.
+                        direct = true;
                     } else {
                         result["reported_status"] = json!("failed");
                         result["summary"] =
                             json!("Handback did not identify the follow-up delivered to this run");
-                        crate::tickets::report(
-                            c,
-                            ticket,
-                            "failed",
-                            None,
-                            result["summary"].as_str(),
-                        )?;
+                        tickets::report(c, id, "failed", None, result["summary"].as_str())?;
                     }
                 }
                 _ => {}
             }
+            let ticket = tickets::by_project(c, &event.project_id, id)?;
+            if ticket.state != "stopped" {
+                match ticket.stage.as_str() {
+                    "waiting_human" if result["reported_status"] == "human_action" => {
+                        let question = ticket.question.as_deref().context("Missing question")?;
+                        let digest = Sha256::digest(question.as_bytes());
+                        direct = ticket_feishu::enqueue(
+                            c,
+                            &event.project_id,
+                            &ticket,
+                            &format!("{}:question:{digest:x}", run.id),
+                            question,
+                            ticket_feishu::Delivery::Question,
+                        )?;
+                    }
+                    "ready" | "blocked" | "failed"
+                        if matches!(
+                            result["reported_status"].as_str(),
+                            Some("ready" | "blocked" | "failed")
+                        ) =>
+                    {
+                        let summary = result["summary"]
+                            .as_str()
+                            .context("Missing report summary")?;
+                        direct = ticket_feishu::enqueue(
+                            c,
+                            &event.project_id,
+                            &ticket,
+                            &format!("{}:result", run.id),
+                            summary,
+                            ticket_feishu::Delivery::Result {
+                                report: &result,
+                                files,
+                            },
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
         }
+    }
+    if direct {
+        result["ticket_delivery"] = json!(true);
     }
     c.execute(
         "UPDATE work_events SET payload=json_set(payload,'$.worker_result',json(?)) WHERE id=?",
         params![result.to_string(), event.id],
     )?;
+    if direct {
+        return Ok(());
+    }
     let run = work::run(c, &event.project_id, &run.id)?;
     let stamp = manager::worker_report_stamp(&run.status, &result, run.ticket_id.is_some());
     manager::observation(
@@ -1046,7 +1213,7 @@ mv "$2.new" "$2"
                     "pane.send_input" => {
                         assert_eq!(args["pane_id"], "w1:p2");
                         assert_eq!(args["keys"], json!(["Enter"]));
-                        assert_eq!(args["text"], prompt(&task, &result).unwrap());
+                        assert_eq!(args["text"], prompt(&task, &result, false).unwrap());
                         assert!(
                             std::process::Command::new("/bin/sh")
                                 .args([mock.as_os_str(), task.as_os_str(), result.as_os_str()])
@@ -1175,7 +1342,7 @@ mv "$2.new" "$2"
             let run = work::run(c, &parent.id, "run")?;
             record_report(c, event, &run, json!({
                 "status":"reported","reported_status":"human_action","question":"Which branch?","run_id":"run"
-            }))?;
+            }), &[])?;
             assert_eq!(crate::tickets::get(c, &parent.id, "local:default", &ticket.id)?.stage, "waiting_human");
             Ok(ticket)
         }).unwrap();

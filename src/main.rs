@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use herdr_feishu_bridge::{
     App, api,
     config::{self, Config},
-    db, mcp, update,
+    db, mcp, update, worker_reporting,
 };
 use serde_json::{Value, json};
 use std::{fs::OpenOptions, path::PathBuf, time::Duration};
@@ -84,6 +84,8 @@ enum Commands {
     },
     /// Run the MCP stdio server, normally started by the agent CLI
     Mcp {
+        #[arg(long, value_enum, default_value = "standalone")]
+        mode: McpMode,
         #[arg(long)]
         credentials: Option<PathBuf>,
     },
@@ -95,6 +97,12 @@ enum Commands {
         command: Updates,
     },
 }
+#[derive(Clone, Copy, ValueEnum)]
+enum McpMode {
+    Standalone,
+    Worker,
+}
+
 #[derive(Subcommand)]
 enum Updates {
     Status,
@@ -311,7 +319,15 @@ async fn main() -> Result<()> {
             "herdr_feishu_bridge=info",
         ))
         .init();
-    if let Commands::Mcp { credentials } = &cli.command {
+    if let Commands::Mcp { mode, credentials } = &cli.command {
+        if matches!(mode, McpMode::Worker) {
+            return worker_reporting::serve(
+                credentials
+                    .as_deref()
+                    .context("Worker MCP requires --credentials")?,
+            )
+            .await;
+        }
         return match credentials {
             Some(path) => mcp::serve(path).await,
             None => {

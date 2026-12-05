@@ -1218,18 +1218,19 @@ pub fn has_takeover(c: &Connection, project: &str, generation: &str) -> Result<b
     )?)
 }
 
+pub(crate) const PROJECT_TAKEOVER_SQL: &str = "EXISTS(
+    SELECT 1 FROM work_leases l
+    LEFT JOIN work_executions e ON e.project_id=l.project_id AND e.generation=l.generation
+    WHERE l.project_id=p.id AND l.active=1
+      AND (e.status IS NULL OR e.status NOT IN ('sleeping','stopped','exited','error'))
+      AND ((p.generation=l.generation AND p.terminal IS NOT NULL)
+           OR EXISTS(SELECT 1 FROM manager_workers w WHERE w.project_id=l.project_id
+                     AND w.generation=l.generation AND w.state IN ('starting','ready')))
+)";
+
 pub fn has_project_takeover(c: &Connection, project: &str) -> Result<bool> {
     Ok(c.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM work_leases l
-            LEFT JOIN work_executions e ON e.project_id=l.project_id AND e.generation=l.generation
-            WHERE l.project_id=? AND l.active=1
-              AND (e.status IS NULL OR e.status NOT IN ('sleeping','stopped','exited','error'))
-              AND (EXISTS(SELECT 1 FROM projects p WHERE p.id=l.project_id
-                          AND p.generation=l.generation AND p.terminal IS NOT NULL)
-                   OR EXISTS(SELECT 1 FROM manager_workers w WHERE w.project_id=l.project_id
-                             AND w.generation=l.generation AND w.state IN ('starting','ready')))
-        )",
+        &format!("SELECT EXISTS(SELECT 1 FROM projects p WHERE p.id=? AND {PROJECT_TAKEOVER_SQL})"),
         [project],
         |row| row.get(0),
     )?)
@@ -1482,6 +1483,26 @@ pub fn snapshot(c: &Connection, project: &str) -> Result<WorkState> {
 /// Record the native transition after prompt submission, without an Agent receipt.
 /// A stale idle snapshot cannot settle a newly submitted prompt. Uncertain input
 /// remains uncertain even if the CLI later becomes idle; it is never replayed.
+pub(crate) const REPORTED_WORKER_TURN_SQL: &str =
+    "(status='settled' AND finished_at IS NULL AND outcome IN ('ready','blocked','failed','handback'))";
+
+pub(crate) fn finish_reported_worker_turn(
+    c: &Connection,
+    project: &str,
+    generation: &str,
+    sequence: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    c.execute(
+        &format!("UPDATE work_runs SET finished_at=?4,updated_at=?4
+         WHERE id=(SELECT id FROM work_runs WHERE project_id=?1 AND generation=?2 ORDER BY rowid DESC LIMIT 1)
+           AND {REPORTED_WORKER_TURN_SQL}
+           AND (native_seq<?3 OR (native_seq IS NULL AND updated_at<=?4-2000))"),
+        params![project,generation,sequence,now],
+    )?;
+    Ok(())
+}
+
 pub fn observe_idle(
     c: &Connection,
     project: &str,

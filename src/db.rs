@@ -724,7 +724,17 @@ impl Db {
                 format!("SELECT {MESSAGE} FROM messages WHERE direction='out' AND status='pending'
                   AND (json_type(attachment,'$.autonomy_publication_revision') IS NULL OR
                        NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=messages.project_id AND NOT ({})))
-                  ORDER BY rowid LIMIT 32", crate::autonomy::PROJECT_READY_SQL)
+                  AND (COALESCE(json_extract(attachment,'$.ticket_delivery'),0)=0
+                       OR json_extract(attachment,'$.ticket_stopped')=1
+                       OR NOT EXISTS(SELECT 1 FROM projects p WHERE p.id=messages.project_id
+                                      AND (p.paused=1 OR {})))
+                  AND NOT EXISTS(SELECT 1 FROM messages card
+                      WHERE card.id=json_extract(messages.attachment,'$.ticket_card_id')
+                      AND card.status IN ('sending','uncertain'))
+                  AND NOT EXISTS(SELECT 1 FROM manager_workers w
+                      WHERE w.generation=json_extract(messages.attachment,'$.ticket_stop_generation')
+                      AND w.state='stopping')
+                  ORDER BY rowid LIMIT 32", crate::autonomy::PROJECT_READY_SQL, crate::work::PROJECT_TAKEOVER_SQL)
             };
             Ok(c.prepare(&sql)?.query_map([],message)?.collect::<rusqlite::Result<_>>()?)
         }).await

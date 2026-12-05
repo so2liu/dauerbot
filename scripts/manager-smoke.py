@@ -39,8 +39,10 @@ for line in sys.stdin:
         continue
     task, result = [Path(json.loads(value)) for value in assignment.groups()]
     request = task.read_text().split("## Verbatim User Request\n", 1)[1]
+    artifact = result.with_name("fixture-deliverable.txt")
+    artifact.write_text("stage-one fallback artifact")
     temp = result.with_suffix(".new")
-    temp.write_text(f"Status: ready\n\n## Summary\n{request}\n\n## Changes\nNone\n\n## Evidence\n{task}\n")
+    temp.write_text(f"Status: ready\n\n## Summary\n{request}\n\n## Changes\nNone\n\n## Evidence\n{task}\n\n## Files\n{artifact}\n")
     temp.replace(result)
 """
 
@@ -319,7 +321,7 @@ def run_checks(h):
             db.execute("PRAGMA query_only=ON")
             return db.execute(sql, params).fetchall()
 
-    MODEL.script({"tool": "delegate", "arguments": {"title": "Native fixture", "target_cli": "custom"}}, {"text": "Done."})
+    MODEL.script({"tool": "delegate", "arguments": {"title": "Native fixture", "target_cli": "custom", "ack": "I’ll run the native fixture."}}, {"text": "Done."})
     fixture.FIXTURE.emit(fixture.message("om_manager_delegate", "Delegate this coding task to the native worker."))
     def ready_ticket():
         ready = rows("SELECT id, worker_generation FROM tickets WHERE stage='ready'")
@@ -330,16 +332,19 @@ def run_checks(h):
         "SELECT json_extract(payload,'$.worker_result.summary') FROM work_events WHERE source='manager_worker'",
     )[0][0]
     assert "Delegate this coding task to the native worker." in worker_result
-    MODEL.script({"tool": "send_md", "arguments": {
-        "to": "oc_fixture", "reply_to_message_id": "om_manager_delegate",
-        "text": "Native fixture done", "ticket_id": ticket, "purpose": "result",
-    }}, {"text": "Done."})
-    fixture.FIXTURE.emit(fixture.message("om_result_fixture", "Publish the fixture result."))
-    fixture.wait_for(
-        lambda: any(m["msg_type"] == "interactive" and "Native fixture done" in m["content"] for m in fixture.FIXTURE.messages),
-        "manager did not send a result card to the topic",
-    )
-    h.checks.append("manager routes the original request to a real isolated HERDR worker and sends a verified ticket result card")
+    def topic_delivery():
+        messages = [m for m in fixture.FIXTURE.messages if m.get("fixture_reply_to") == "om_manager_delegate"]
+        return messages if any(m["msg_type"] == "file" for m in messages) else None
+
+    delivery = fixture.wait_for(topic_delivery, "host did not deliver the worker result and attachment")
+    assert [m["msg_type"] for m in delivery] == ["interactive", "interactive", "file"], delivery
+    accepted, ready = [json.loads(m["content"]) for m in delivery[:2]]
+    assert accepted["header"]["template"] == "blue"
+    assert accepted["body"]["elements"][0]["content"] == "I’ll run the native fixture."
+    assert ready["header"]["template"] == "green"
+    assert ready["body"]["elements"][0]["content"] == worker_result
+    assert any(b"stage-one fallback artifact" in upload for upload in fixture.FIXTURE.uploads)
+    h.checks.append("real isolated HERDR worker uses RESULT.md; host sends acceptance, verbatim result and file in order to the same Feishu topic")
 
     # Crash after the real delegation while the next model call is held.
     # Recovery should reuse the transcript without replaying the tool.
@@ -360,7 +365,10 @@ def run_checks(h):
         {"text": "Done."},
     )
     h.api(route + "/pause", {"paused": False})
-    fixture.wait_for(lambda: rows("SELECT id FROM manager_inputs WHERE project_id=? AND kind='worker' AND status='queued'", (h.key,)), "native receipts did not queue before batch finish", timeout=15)
+    fixture.wait_for(
+        lambda: rows("SELECT 1 FROM work_events WHERE source='manager_worker' AND json_extract(payload,'$.worker_result.ticket_delivery')=1")
+        == [(1,), (1,)], "second native report did not go directly to its topic", timeout=30,
+    )
     batch_ids = rows("SELECT id FROM manager_inputs WHERE project_id=? AND kind='user' AND json_extract(payload,'$.user_input.body') LIKE 'Owned FIFO batch instruction %' ORDER BY rowid", (h.key,))
     assert len(batch_ids) == 3
     owners = [rows("SELECT i.status,own.run_id FROM manager_inputs i JOIN manager_input_claims own ON own.input_id=i.id WHERE i.id=?", (input_id,))[0] for (input_id,) in batch_ids]
@@ -402,7 +410,7 @@ def run_checks(h):
     recovery_request = len(MODEL.requests)
     h.boot()
     fixture.wait_for(lambda: any("manager-batch-recovered-once" in m["content"] for m in fixture.FIXTURE.messages), "batch transcript did not recover after fixture process loss", timeout=30)
-    fixture.wait_for(drained, "owned batch and queued receipts did not drain after recovery", timeout=30)
+    fixture.wait_for(drained, "owned batch did not drain after recovery", timeout=30)
     assert rows("SELECT status FROM manager_runs WHERE id=?", (batch_run,))[0][0] == "superseded"
     for (input_id,) in batch_ids:
         assert rows("SELECT status FROM manager_inputs WHERE id=?", (input_id,))[0][0] == "consumed"
@@ -414,8 +422,8 @@ def run_checks(h):
     assert resumed[:len(before_restart)] == before_restart, "recovery changed the persisted transcript prefix"
     assert rows("SELECT count(*) FROM work_events WHERE project_id=? AND source='manager_worker'", (h.key,))[0][0] == delegation_before + 1
     assert len([m for m in fixture.FIXTURE.messages if "manager-batch-recovered-once" in m["content"]]) == 1
-    assert rows("SELECT count(*) FROM manager_inputs WHERE project_id=? AND kind='worker' AND status='consumed' AND json_extract(payload,'$.semantic_task_success')='unconfirmed'", (h.key,))[0][0] >= 1
-    h.checks.append("FIFO inputs atomically owned; real worker reports do not preempt; fixture process loss resumes the transcript with one delegation and reply")
+    assert rows("SELECT count(*) FROM manager_inputs WHERE project_id=? AND kind='worker' AND json_extract(payload,'$.kind') IN ('worker_run','worker_message')", (h.key,)) == [(0,)]
+    h.checks.append("FIFO inputs atomically owned; direct ticket reports never wake the router; process loss resumes the transcript with one delegation and reply")
 
     MODEL.script({"error": True, "repeat": True}, trigger="Exercise a manager provider outage.")
     fixture.FIXTURE.emit(fixture.message("om_manager_unavailable", "Exercise a manager provider outage."))

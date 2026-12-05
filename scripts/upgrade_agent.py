@@ -95,6 +95,7 @@ def initialize():
 
 legacy = initialize()
 buffer = b""
+contract_anchor = {}
 try:
     while True:
         buffer += os.read(0, 65536)
@@ -103,13 +104,17 @@ try:
             event = ET.fromstring(raw.removeprefix(b"\x1b[200~").decode())
             status("working")
             body = event.findtext("feishu_message/body") or event.findtext("body") or ""
+            source = event.find("feishu_message")
+            anchor = {}
+            if source is not None and source.find("source").get("chat_id"):
+                anchor["reply_to_message_id"] = source.get("message_id")
             with (workspace / "received.jsonl").open("a") as out:
                 out.write(json.dumps({"body": body, "event": event.attrib["event_id"]}) + "\n")
             if body == "hold-before-upgrade":
                 continue
             if body == "contract-uncertain":
                 outcome = rpc("tools/call", {"name":"send_md", "arguments":{
-                    "to":"oc_fixture", "text":"contract-uncertain", "request_id":"contract-uncertain"}})
+                    "to":"oc_fixture", "text":"contract-uncertain", "request_id":"contract-uncertain", **anchor}})
                 assert outcome.get("isError"), outcome
                 status("idle")
                 continue
@@ -127,16 +132,17 @@ try:
                     timer_file.write_text(json.dumps({"request_id": "contract-timer", "name": "Contract timer", "prompt": "future-contract-work",
                          "kind": "once", "at": (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).isoformat(),
                          "timezone": "UTC", "purpose": "internal"}))
+                contract_anchor = contract_anchor or anchor
                 for _ in range(2):
-                    tool("send_md", {"to": "oc_fixture", "text": "contract-text", "request_id": "contract-md"})
-                    tool("send_file", {"to": "oc_fixture", "path": str(report), "request_id": "contract-file"})
+                    tool("send_md", {"to": "oc_fixture", "text": "contract-text", "request_id": "contract-md", **contract_anchor})
+                    tool("send_file", {"to": "oc_fixture", "path": str(report), "request_id": "contract-file", **contract_anchor})
                     tool("schedule_run", json.loads(timer_file.read_text()))
                 with (workspace / "contract-results.jsonl").open("a") as out:
                     out.write(json.dumps({"body":body,"mcp_pid":proc.pid}) + "\n")
             if legacy:
                 tool("ack_event", {"event_id": event.attrib["event_id"]})
             tool("send_markdown" if legacy else "send_md",
-                 {"to": "oc_fixture", "text": body, "request_id": "reply-" + event.attrib["event_id"]})
+                 {"to": "oc_fixture", "text": body, "request_id": "reply-" + event.attrib["event_id"], **anchor})
             if legacy:
                 tool("finish_run", {"run_id": event.attrib["run_id"], "outcome": "completed", "summary": "Fixture result sent"})
             status("idle")

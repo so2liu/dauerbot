@@ -111,6 +111,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/projects/{id}/messages", post(inject))
         .route("/projects/{id}/outbox", post(outbox))
         .route("/projects/{id}/register", post(register))
+        .route("/projects/{id}/worker-reporting", post(worker_reporting))
         .route(
             "/projects/{id}/upload",
             post(upload).layer(DefaultBodyLimit::max(
@@ -196,12 +197,47 @@ async fn auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Resp
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
+    let path = req.uri().path().trim_start_matches("/api");
+    let parts: Vec<_> = path.split('/').collect();
+    if let ["", "projects", project, "worker-reporting"] = parts.as_slice() {
+        let generation = req
+            .headers()
+            .get("x-hfb-generation")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let (project, token) = (project.to_string(), token.to_owned());
+        let (stored_project, stored_generation) = (project.clone(), generation.clone());
+        if req.method() == "POST"
+            && app
+                .db
+                .call(move |c| {
+                    crate::worker_reporting::authorized(
+                        c,
+                        &stored_project,
+                        &stored_generation,
+                        &token,
+                    )
+                })
+                .await
+                .unwrap_or(false)
+        {
+            req.extensions_mut().insert(SessionAuthority {
+                project,
+                generation,
+            });
+            return next.run(req).await;
+        }
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"A valid worker reporting credential is required"})),
+        )
+            .into_response();
+    }
     if equal(token, &cfg.token) {
         return next.run(req).await;
     }
     // A project credential can only access the project's MCP operations.
-    let path = req.uri().path().trim_start_matches("/api");
-    let parts: Vec<_> = path.split('/').collect();
     if parts.len() == 4
         && parts[1] == "projects"
         && ["register", "outbox", "timers"].contains(&parts[3])
@@ -252,6 +288,17 @@ async fn auth(State(app): State<Arc<App>>, mut req: Request, next: Next) -> Resp
     )
         .into_response()
 }
+async fn worker_reporting(
+    State(app): State<Arc<App>>,
+    Extension(authority): Extension<SessionAuthority>,
+    Json(operation): Json<crate::worker_reporting::Operation>,
+) -> ApiResult {
+    Ok(Json(
+        crate::worker_reporting::apply(&app, authority.project, authority.generation, operation)
+            .await?,
+    ))
+}
+
 async fn admission(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     let control = matches!(
         req.uri().path(),

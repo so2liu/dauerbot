@@ -2,14 +2,19 @@
 use crate::{
     App,
     bot::Binding,
+    db,
     manager::{self, Purpose},
     tickets::{self, Ticket},
+    work,
 };
 use anyhow::{Context, Result, ensure};
 use open_lark::ws_client::{CardActionTrigger, CardActionTriggerResponse, CardToast};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const STOP_ACTION: &str = "dauerbot_ticket_stop";
 
@@ -23,7 +28,13 @@ pub(crate) fn card_text(text: &str) -> &str {
     truncate(text, 3_000)
 }
 
-pub(crate) fn card(c: &Connection, ticket: &Ticket, purpose: Purpose, text: &str) -> Result<Value> {
+fn card(
+    c: &Connection,
+    ticket: &Ticket,
+    purpose: Purpose,
+    text: &str,
+    report: Option<&Value>,
+) -> Result<Value> {
     let (title, color) = match (purpose, ticket.stage.as_str()) {
         (Purpose::Ack, _) => ("Accepted", "blue"),
         (Purpose::Attention, _) => ("Needs Decision", "orange"),
@@ -46,19 +57,10 @@ pub(crate) fn card(c: &Connection, ticket: &Ticket, purpose: Purpose, text: &str
     if let Some(model) = model {
         footer.push_str(&format!(" · {}", truncate(&model, 120)));
     }
-    if matches!(purpose, Purpose::Result) {
-        let report: Option<String> = c.query_row(
-            "SELECT json_extract(e.payload,'$.worker_result') FROM work_runs r JOIN work_events e ON e.id=r.event_id
-             WHERE r.ticket_id=? AND r.status!='cancelled' AND json_extract(e.payload,'$.worker_result.run_id')=r.id
-             ORDER BY r.rowid DESC LIMIT 1",
-            [&ticket.id], |r| r.get(0),
-        ).optional()?;
-        if let Some(report) = report {
-            let report: Value = serde_json::from_str(&report)?;
-            for (key, label) in [("changes", "Changes"), ("evidence", "Evidence")] {
-                if let Some(value) = report[key].as_str() {
-                    footer.push_str(&format!("\n{label}: {}", truncate(value, 500)));
-                }
+    if let Some(report) = report {
+        for (key, label) in [("changes", "Changes"), ("evidence", "Evidence")] {
+            if let Some(value) = report[key].as_str() {
+                footer.push_str(&format!("\n{label}: {}", truncate(value, 500)));
             }
         }
     }
@@ -68,7 +70,7 @@ pub(crate) fn card(c: &Connection, ticket: &Ticket, purpose: Purpose, text: &str
         );
     }
     let mut elements = vec![
-        json!({"tag":"markdown","content":card_text(text)}),
+        json!({"tag":"markdown","content":text}),
         json!({"tag":"div","text":{"tag":"plain_text","content":footer}}),
     ];
     if matches!(purpose, Purpose::Ack | Purpose::Attention) {
@@ -77,13 +79,190 @@ pub(crate) fn card(c: &Connection, ticket: &Ticket, purpose: Purpose, text: &str
             "behaviors":[{"type":"callback","value":{"action":STOP_ACTION,"ticket_id":ticket.id}}],
         }));
     }
-    let card = json!({
+    let mut card = json!({
         "schema":"2.0","config":{"enable_forward":false},
         "header":{"title":{"tag":"plain_text","content":format!("{title} · {}",ticket.title)},"template":color},
         "body":{"elements":elements},
     });
+    if crate::feishu::ensure_card(&card).is_err() {
+        card["body"]["elements"][0]["content"] = json!(card_text(text));
+    }
     crate::feishu::ensure_card(&card)?;
     Ok(card)
+}
+
+pub(crate) fn ticket_file(p: &db::Project, path: &Path) -> Result<PathBuf> {
+    let path = crate::feishu::manager_file(p, path)?;
+    ensure!(
+        path.starts_with(Path::new(&p.path).canonicalize()?),
+        "Report files must resolve inside the project workspace"
+    );
+    ensure!(
+        (1..=crate::feishu::MAX_FILE).contains(&path.metadata()?.len()),
+        "File size must be greater than 0 and at most 100 MB"
+    );
+    Ok(path)
+}
+
+pub(crate) enum Delivery<'a> {
+    Accepted,
+    FollowUp(&'a work::Event),
+    Question,
+    Result {
+        report: &'a Value,
+        files: &'a [PathBuf],
+    },
+    Stopped(Option<&'a str>),
+    StopUncertain(&'a str),
+}
+
+/// Queue the card and its attachments in the transaction that records the ticket change.
+pub(crate) fn enqueue(
+    c: &Connection,
+    project: &str,
+    ticket: &Ticket,
+    key: &str,
+    text: &str,
+    delivery: Delivery<'_>,
+) -> Result<bool> {
+    if !ticket.channel.starts_with("feishu:") {
+        return Ok(false);
+    }
+    let origin = work::event(c, project, &ticket.origin_event_id)?;
+    let anchor_event = match delivery {
+        Delivery::FollowUp(event) => event,
+        _ => &origin,
+    };
+    let (anchor, app, chat) = match anchor_event.source.as_str() {
+        "feishu" => {
+            let attachment = &anchor_event.payload["attachment"];
+            (
+                Some(anchor_event.source_id.as_str()),
+                attachment["bot_app_id"].as_str(),
+                attachment["source"]["chat_id"].as_str(),
+            )
+        }
+        "autonomy" => {
+            let payload = &anchor_event.payload;
+            (
+                payload["anchor"].as_str(),
+                payload["app_id"].as_str(),
+                payload["to"].as_str(),
+            )
+        }
+        _ => return Ok(false),
+    };
+    let (Some(anchor), Some(app), Some(chat)) = (anchor, app, chat) else {
+        return Ok(false);
+    };
+    if ticket.channel != format!("feishu:{app}:{chat}")
+        || crate::feishu::recipient_type(chat).ok() != Some("chat_id")
+    {
+        return Ok(false);
+    }
+    if let Err(error) = db::validate_out_anchor(c, project, app, chat, anchor) {
+        return if error.is::<rusqlite::Error>() {
+            Err(error)
+        } else {
+            Ok(false)
+        };
+    }
+    let key = format!("ticket:{}:{key}", ticket.id);
+    if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE project_id=? AND direction='out' AND source_id=?)",
+        params![project,key], |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(true);
+    }
+    let purpose = match delivery {
+        Delivery::Accepted | Delivery::FollowUp(_) => Purpose::Ack,
+        Delivery::Question => Purpose::Attention,
+        Delivery::Result { .. } | Delivery::Stopped(_) | Delivery::StopUncertain(_) => {
+            Purpose::Result
+        }
+    };
+    let (report, files) = match delivery {
+        Delivery::Result { report, files } => (Some(report), files),
+        _ => (None, &[][..]),
+    };
+    let base = json!({
+        "to":chat,"reply_to_message_id":anchor,"ticket_id":ticket.id,"purpose":purpose,
+        "ticket_delivery":true,"ticket_origin":anchor_event.id,
+        "ticket_stopped":matches!(delivery, Delivery::Stopped(_) | Delivery::StopUncertain(_)),
+    });
+    let mut attachment = base.clone();
+    match delivery {
+        Delivery::FollowUp(_) => {}
+        Delivery::StopUncertain(generation) => {
+            attachment["ticket_stop_uncertain_generation"] = json!(generation);
+        }
+        _ => {
+            attachment["interactive_card"] = card(c, ticket, purpose, text, report)?;
+            if let Delivery::Stopped(Some(generation)) = delivery {
+                attachment["ticket_stop_generation"] = json!(generation);
+            }
+        }
+    }
+    let card_id = db::enqueue_out_request(c, project, app, &key, text, attachment)?;
+    for (index, path) in files.iter().enumerate() {
+        let mut attachment = base.clone();
+        attachment["path"] = json!(path);
+        attachment["ticket_card_id"] = json!(card_id);
+        db::enqueue_out_request(
+            c,
+            project,
+            app,
+            &format!("{key}:file:{index}"),
+            "",
+            attachment,
+        )?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn admit(c: &Connection, project: &str, attachment: &Value) -> Result<bool> {
+    let ticket = tickets::by_project(
+        c,
+        project,
+        attachment["ticket_id"].as_str().unwrap_or_default(),
+    )?;
+    ensure!(
+        (ticket.state == "stopped") == (attachment["ticket_stopped"] == true),
+        "Ticket delivery was superseded by stop"
+    );
+    if ticket.state == "stopped" {
+        let stopping = |generation: &str| {
+            c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM manager_workers WHERE project_id=? AND generation=? AND state='stopping')",
+            params![project,generation], |row| row.get::<_, bool>(0),
+        )
+        };
+        if let Some(generation) = attachment["ticket_stop_generation"].as_str()
+            && stopping(generation)?
+        {
+            return Ok(false);
+        }
+        if let Some(generation) = attachment["ticket_stop_uncertain_generation"].as_str() {
+            ensure!(
+                stopping(generation)?,
+                "The stop receipt was superseded by verified termination"
+            );
+        }
+    } else if db::project_by_key(c, project)?.paused || work::has_project_takeover(c, project)? {
+        return Ok(false);
+    }
+    if let Some(card) = attachment["ticket_card_id"].as_str() {
+        let state: String = c.query_row(
+            "SELECT status FROM messages WHERE project_id=? AND id=?",
+            params![project, card],
+            |row| row.get(0),
+        )?;
+        if matches!(state.as_str(), "pending" | "sending" | "uncertain") {
+            return Ok(false);
+        }
+        ensure!(state == "sent", "The ticket result card was not delivered");
+    }
+    Ok(true)
 }
 
 fn authorize(c: &Connection, binding: &Binding, event: &CardActionTrigger) -> Result<Ticket> {
@@ -126,7 +305,11 @@ fn authorize(c: &Connection, binding: &Binding, event: &CardActionTrigger) -> Re
     let allowed: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM messages card JOIN project_bots b ON b.project_id=card.project_id
          JOIN work_events e ON e.id=?5 AND e.project_id=b.project_id
-         JOIN messages origin ON origin.id=e.message_id AND origin.direction='in'
+         LEFT JOIN messages origin ON origin.id=e.message_id AND origin.direction='in'
+         LEFT JOIN proposals approved ON approved.execution_event_id=e.id AND approved.project_id=e.project_id
+            AND approved.status='approved'
+         LEFT JOIN autonomy_settings settings ON settings.project_id=e.project_id
+            AND settings.app_id=?2 AND settings.chat_id=?3
          WHERE b.project_id=?1 AND b.app_id=?2 AND card.direction='out' AND card.status='sent'
            AND json_extract(card.attachment,'$.bot_app_id')=?2
            AND json_extract(card.attachment,'$.sent_chat_id')=?3
@@ -135,9 +318,13 @@ fn authorize(c: &Connection, binding: &Binding, event: &CardActionTrigger) -> Re
            AND json_extract(card.attachment,'$.purpose') IN ('ack','attention')
            AND json_extract(card.attachment,'$.interactive_card.body.elements[2].behaviors[0].value.action')=?8
            AND json_extract(card.attachment,'$.interactive_card.body.elements[2].behaviors[0].value.ticket_id')=?6
-           AND json_extract(origin.attachment,'$.bot_app_id')=?2
-           AND json_extract(origin.attachment,'$.source.chat_id')=?3
-           AND json_extract(origin.attachment,'$.source.sender.open_id')=?7)",
+           AND ((e.source='feishu' AND json_extract(origin.attachment,'$.bot_app_id')=?2
+                 AND json_extract(origin.attachment,'$.source.chat_id')=?3
+                 AND json_extract(origin.attachment,'$.source.sender.open_id')=?7)
+              OR (e.source='autonomy' AND json_extract(e.payload,'$.app_id')=?2
+                 AND json_extract(e.payload,'$.to')=?3
+                 AND (approved.decided_by=?7 OR
+                      (approved.decided_by='local-admin' AND settings.owner_open_id=?7)))))",
         params![binding.project_id,binding.app_id,context.open_chat_id,context.open_message_id,
             ticket.origin_event_id,ticket_id,operator.open_id,STOP_ACTION], |r| r.get(0),
     )?;
@@ -244,7 +431,7 @@ mod tests {
                 (Purpose::Result,"stopped","grey","Stopped",false),
             ] {
                 ticket.stage = stage.into();
-                let rendered = card(c, &ticket, purpose, &"问\u{1}".repeat(9_000))?;
+                let rendered = card(c, &ticket, purpose, &"问\u{1}".repeat(9_000), None)?;
                 crate::feishu::ensure_card(&rendered)?;
                 assert_eq!(rendered["header"]["template"], color);
                 assert_eq!(rendered["header"]["title"]["content"], format!("{label} · Ship the change"));
@@ -255,7 +442,7 @@ mod tests {
                 }
             }
             let binding = crate::bot::get(c, &p.id)?.unwrap();
-            let sent = card(c, &ticket, Purpose::Ack, "Accepted")?;
+            let sent = card(c, &ticket, Purpose::Ack, "Accepted", None)?;
             c.execute(
                 "INSERT INTO messages(id,project_id,direction,source_id,content,status,attachment,created_at,updated_at)
                  VALUES('card',?,'out','effect','Accepted','sent',?,?,?)",
@@ -308,6 +495,15 @@ mod tests {
             }
         })
         .await?;
+        // A duplicate callback still resolves to the same persisted stop receipt.
+        stop(&app, &binding, &valid).await?;
+        let outbound = app.db.pending("out").await?;
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(outbound[0].attachment["reply_to_message_id"], "om_origin");
+        assert_eq!(
+            outbound[0].attachment["interactive_card"]["header"]["template"],
+            "grey"
+        );
         let later = app.db.ingest_bot(&p.id, "cli_ticket", "oc_card", "om_later", "New request", &json!({
             "source":{"chat_id":"oc_card","chat_type":"p2p","root_id":"om_origin","sender":{"open_id":"ou_requester"}}
         }))?.unwrap();

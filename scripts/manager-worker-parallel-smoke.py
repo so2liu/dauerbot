@@ -190,6 +190,15 @@ def run(binary, quota):
                     "SELECT result FROM manager_effects WHERE name='delegate' ORDER BY rowid DESC LIMIT 1",
                 ).fetchone()[0]
                 assert "already delivered directly to ticket" in rejection
+            def stopped_card():
+                cards = [json.loads(message["content"]) for message in smoke.fixture.FIXTURE.messages
+                         if message["msg_type"] == "interactive"
+                         and message.get("fixture_reply_to") == "om_stop_fixture"]
+                return [card for card in cards if card["header"]["template"] == "grey"]
+
+            cards = smoke.fixture.wait_for(stopped_card, "host did not send the stop card")
+            assert len(cards) == 1
+            assert cards[0]["header"]["title"]["content"] == "Stopped · " + stop_tag
             other = next(seat for seat in (first, second) if seat["generation"] != stopped_worker["generation"])
             os.kill(other["pid"], 0)
             assert not (h.workspace / (stop_tag + ".end")).exists()
