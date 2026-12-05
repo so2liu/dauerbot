@@ -1017,8 +1017,8 @@ mod tests {
                       params![project.id,json!({"terminal_id":"fixture"}).to_string(),db::now()])?;
             tickets::working(c, new, "unverified-worker", db::now())?;
             c.execute(
-                "INSERT INTO work_runs(id,project_id,task_id,event_id,generation,status,ticket_id,started_at,updated_at)
-                 VALUES('unverified-run',?,?,?,'unverified-worker','submitted',?,?,?)",
+                "INSERT INTO work_runs(id,project_id,task_id,event_id,generation,status,outcome,ticket_id,started_at,updated_at)
+                 VALUES('unverified-run',?,?,?,'unverified-worker','settled','ready',?,?,?)",
                 params![project.id,event.task_id,event.id,new,db::now(),db::now()],
             )?;
             Ok(())

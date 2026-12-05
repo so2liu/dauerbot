@@ -252,23 +252,32 @@ pub(crate) fn stop_project(c: &Connection, project: &str) -> Result<()> {
     Ok(())
 }
 
-/// Caller holds the project lock. Return the exact generation that owned an
-/// active run, or a previously cancelled run whose close is still unverified.
+/// Caller holds the project lock. Return the exact generation that still owns
+/// the native turn, including a cancelled run whose close is unverified.
 pub(crate) fn stop(c: &Connection, ticket: &Ticket) -> Result<(usize, Option<String>)> {
-    let generation = c.query_row(
-        "SELECT r.generation FROM work_runs r JOIN manager_workers w ON w.generation=r.generation
+    let owned: Option<(String, String)> = c.query_row(
+        &format!("SELECT r.generation,r.id FROM work_runs r JOIN manager_workers w ON w.generation=r.generation
          WHERE r.ticket_id=? AND r.generation=? AND w.state!='closed'
          AND r.rowid=(SELECT MAX(rowid) FROM work_runs WHERE generation=r.generation)
          AND (r.status IN ('submitting','submitted','running','uncertain')
-             OR (r.status='cancelled' AND w.state='stopping'))",
-        params![ticket.id, ticket.worker_generation], |r| r.get(0),
+             OR {}
+             OR (r.status='cancelled' AND w.state='stopping'))", work::REPORTED_WORKER_TURN_SQL),
+        params![ticket.id, ticket.worker_generation], |r| Ok((r.get(0)?,r.get(1)?)),
     ).optional()?;
-    if let Some(generation) = &generation {
+    if let Some((generation, _)) = &owned {
         c.execute(
             "UPDATE manager_workers SET state='stopping' WHERE generation=?",
             [generation],
         )?;
+        // The seat may already be reserved for another ticket whose input has
+        // not been submitted. Reassign that input after closing this seat.
+        c.execute(
+            "UPDATE work_events SET payload=json_remove(payload,'$.target_generation') WHERE source='manager_worker'
+             AND status='worker_waiting' AND json_extract(payload,'$.target_generation')=?",
+            [generation],
+        )?;
     }
+    let owning_run = owned.as_ref().map(|(_, run)| run);
     let now = db::now();
     c.execute(
         "UPDATE tickets SET state='stopped',stage='stopped',question=NULL,last_error=NULL,updated_at=? WHERE id=?",
@@ -276,14 +285,16 @@ pub(crate) fn stop(c: &Connection, ticket: &Ticket) -> Result<(usize, Option<Str
     )?;
     let runs = c.execute(
         "UPDATE work_runs SET status='cancelled',error=?,finished_at=?,updated_at=? WHERE ticket_id=?
-         AND status IN ('queued','submitting','submitted','running','uncertain','failed','interrupted')",
-        params![STOP_REASON, now, now, ticket.id],
+         AND (status IN ('queued','submitting','submitted','running','uncertain','failed','interrupted')
+              OR (id=? AND status='settled'))",
+        params![STOP_REASON, now, now, ticket.id, owning_run],
     )?;
     c.execute(
         "UPDATE work_events SET status='cancelled',error=?,updated_at=? WHERE source='manager_worker'
          AND json_valid(payload) AND json_extract(payload,'$.ticket_id')=?
-         AND status IN ('queued','worker_waiting','submitting','submitted','acknowledged','uncertain','failed')",
-        params![STOP_REASON, now, ticket.id],
+         AND (status IN ('queued','worker_waiting','submitting','submitted','acknowledged','uncertain','failed')
+              OR (status='delivered' AND id=(SELECT event_id FROM work_runs WHERE id=?)))",
+        params![STOP_REASON, now, ticket.id, owning_run],
     )?;
     c.execute(
         "UPDATE work_tasks SET status='cancelled',updated_at=? WHERE id IN (
@@ -291,7 +302,7 @@ pub(crate) fn stop(c: &Connection, ticket: &Ticket) -> Result<(usize, Option<Str
             AND json_extract(payload,'$.ticket_id')=? AND status='cancelled')",
         params![now, ticket.id],
     )?;
-    Ok((runs, generation))
+    Ok((runs, owned.map(|(generation, _)| generation)))
 }
 
 #[cfg(test)]

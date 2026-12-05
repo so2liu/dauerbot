@@ -880,9 +880,10 @@ pub(crate) fn settle_reported(
     summary: &str,
 ) -> Result<()> {
     let now = db::now();
+    // A submitted result settles the task but does not prove the CLI turn ended.
     c.execute(
-        "UPDATE work_runs SET status='settled',outcome=?,summary=?,error='',finished_at=?,updated_at=? WHERE id=?",
-        params![status,summary,now,now,run.id],
+        "UPDATE work_runs SET status='settled',outcome=?,summary=?,error='',finished_at=NULL,updated_at=? WHERE id=?",
+        params![status,summary,now,run.id],
     )?;
     c.execute(
         "UPDATE work_events SET status='delivered',error='',updated_at=? WHERE id=?",

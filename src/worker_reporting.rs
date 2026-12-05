@@ -605,7 +605,14 @@ mod tests {
                 (current.state.as_str(), current.stage.as_str()),
                 ("ended", "ready")
             );
-            assert_eq!(work::run(c, &project.id, "attempt")?.status, "settled");
+            let run = work::run(c, &project.id, "attempt")?;
+            assert_eq!(run.status, "settled");
+            assert!(run.finished_at.is_none());
+            work::submission_sequence(c, &run.id, Some(5))?;
+            work::finish_reported_worker_turn(c, &project.id, "worker", Some(5), db::now())?;
+            assert!(work::run(c, &project.id, &run.id)?.finished_at.is_none());
+            work::finish_reported_worker_turn(c, &project.id, "worker", Some(6), db::now())?;
+            assert!(work::run(c, &project.id, &run.id)?.finished_at.is_some());
             assert_eq!(
                 work::event(c, &project.id, "attempt")?.payload["worker_result"]["summary"],
                 summary
@@ -647,7 +654,10 @@ mod tests {
             )?;
             assert_eq!(handbacks, 1);
             let current = tickets::get(c, &project.id, channel, &ticket.id)?;
-            tickets::stop(c, &current)?;
+            let (cancelled, owned) = tickets::stop(c, &current)?;
+            assert_eq!(cancelled, 1);
+            assert_eq!(owned.as_deref(), Some("worker"));
+            assert_eq!(work::run(c, &project.id, "next")?.status, "cancelled");
             Ok(())
         })?;
         let stopped = report(ask).await?;

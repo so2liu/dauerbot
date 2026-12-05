@@ -1483,6 +1483,26 @@ pub fn snapshot(c: &Connection, project: &str) -> Result<WorkState> {
 /// Record the native transition after prompt submission, without an Agent receipt.
 /// A stale idle snapshot cannot settle a newly submitted prompt. Uncertain input
 /// remains uncertain even if the CLI later becomes idle; it is never replayed.
+pub(crate) const REPORTED_WORKER_TURN_SQL: &str =
+    "(status='settled' AND finished_at IS NULL AND outcome IN ('ready','blocked','failed','handback'))";
+
+pub(crate) fn finish_reported_worker_turn(
+    c: &Connection,
+    project: &str,
+    generation: &str,
+    sequence: Option<i64>,
+    now: i64,
+) -> Result<()> {
+    c.execute(
+        &format!("UPDATE work_runs SET finished_at=?4,updated_at=?4
+         WHERE id=(SELECT id FROM work_runs WHERE project_id=?1 AND generation=?2 ORDER BY rowid DESC LIMIT 1)
+           AND {REPORTED_WORKER_TURN_SQL}
+           AND (native_seq<?3 OR (native_seq IS NULL AND updated_at<=?4-2000))"),
+        params![project,generation,sequence,now],
+    )?;
+    Ok(())
+}
+
 pub fn observe_idle(
     c: &Connection,
     project: &str,

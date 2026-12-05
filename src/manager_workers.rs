@@ -967,7 +967,10 @@ async fn reconcile_one(
     }
     let sequence = record["state_change_seq"].as_i64();
     let parent = parent.clone();
-    if !plain {
+    if plain && worker.execution["worker_mcp"] == true && matches!(status, "idle" | "done") {
+        let (project, generation) = (id.clone(), generation.clone());
+        app.db.call(move |c| work::finish_reported_worker_turn(c, &project, &generation, sequence, db::now())).await?;
+    } else if !plain {
         let collect_id = id.clone();
         let collect_generation = generation.clone();
         app.db
