@@ -1,5 +1,7 @@
 # Dauerbot
 
+> **Archived and read-only.** Dauerbot has moved into the [Tiny365 monorepo](https://github.com/so2liu/tiny365/tree/main/apps/dauerbot). All future development and releases starting with 0.7.1 take place there. See [Dauerbot downloads](https://tiny365.app/dauerbot).
+
 A native macOS workspace that connects Feishu messages and scheduled runs to native CLI agents running on demand in HERDR. Built with Rust and GPUI, with an independent daemon shared by the desktop app, CLI, and MCP server.
 
 One bot belongs to one user project and its conversation. Direct messages and group messages reach the same main session; the agent chooses where to send its replies. Dauerbot supports Codex, Claude Code, Pi, and Antigravity through their installed CLIs and existing account and model settings. Watch and take over the real terminal directly in Dauerbot. The lightweight daemon stays online; sessions with verified native-child coverage can sleep after ten idle minutes and wake for new work. Sessions with unknown child coverage stay available. Native mode uses the selected CLI directly. An optional built-in management Agent uses a separately configured model API for coordination while the native CLI continues to perform coding work.
